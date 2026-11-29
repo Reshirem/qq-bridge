@@ -347,12 +347,12 @@ test('friend request tools register by default, honor config toggle, validate in
   assert.equal(missingTarget.isError, true);
   assert.match(missingTarget.content[0].text, /flag 和 userId 至少/);
 
-  const rejectWithRemark = await callTool('qq_handle_friend_request', { flag: 'f1', approve: false, remark: '不应存在' });
-  assert.equal(rejectWithRemark.isError, true);
-  assert.match(rejectWithRemark.content[0].text, /拒绝好友申请时不能设置备注/);
+  const rejectWithRemark = await callTool('qq_handle_friend_request', { flag: 'f1', approve: false, remark: '不应存在', reason: '暂不添加' });
+  assert.equal(rejectWithRemark.isError, undefined);
+  assert.deepEqual(requests[2].body, { approve: false, flag: 'f1', reason: '暂不添加' });
 
   await assert.rejects(callTool('qq_handle_friend_request', { flag: 'f1', approve: true, remark: 'x'.repeat(65) }));
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
 
   const disabled = loadQQTools(async () => assert.fail('disabled tool must not call bridge'), {
     socialV2: { tools: { friendRequests: false, groupInvites: false } },
@@ -399,11 +399,11 @@ test('qq_list_group_invites and qq_handle_group_invite forward calls, enforce ar
   assert.match(missingTarget.content[0].text, /flag 和 groupId 至少/);
 
   const approveWithReason = await callTool('qq_handle_group_invite', { flag: 'native:600010001:999', approve: true, reason: '不应存在' });
-  assert.equal(approveWithReason.isError, true);
-  assert.match(approveWithReason.content[0].text, /不需要拒绝理由/);
+  assert.equal(approveWithReason.isError, undefined);
+  assert.deepEqual(requests[2].body, { approve: true, flag: 'native:600010001:999' });
 
   await assert.rejects(callTool('qq_handle_group_invite', { flag: 'native:600010001:999', approve: false, reason: 'x'.repeat(101) }));
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
 
   const disabled = loadQQTools(async () => assert.fail('disabled tool must not call bridge'), {
     socialV2: { tools: { groupInvites: false, getVideo: false } },

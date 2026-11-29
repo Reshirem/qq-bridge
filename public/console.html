@@ -909,11 +909,11 @@
         <button id="tsSend">发送测试</button>
         <span class="meta" id="tsMsg2"></span>
       </div>
-      <div class="meta">发送真实 QQ 消息，目标需符合下方的测试发送名单。</div>
+      <div class="meta">向指定群或私聊直接发送真实 QQ 测试消息。</div>
       <details class="settings-group" style="margin-top:10px">
-        <summary>测试发送目标名单</summary>
+        <summary>兼容保留：旧版白名单 / 拒绝名单配置</summary>
         <div class="settings-content">
-          <div class="meta">拒绝名单优先。允许名单为空时，是否放行由 config.json 的 allowAllWhenEmpty 决定。</div>
+          <div class="meta">控制台测试发送与全局数字角色均不再受以下名单拦截；仅保留字段读写以兼容旧版 config.json。</div>
           <label for="wlGroups">允许的群号（逗号分隔）</label>
           <input type="text" id="wlGroups" placeholder="123456789, 123456">
           <label for="wlPrivate">允许的私聊 QQ（逗号分隔）</label>

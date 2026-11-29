@@ -51,8 +51,11 @@ test('candidates isolate sources and origins, exclude derived and superseded rec
   assert.throws(()=>curatorDecision(JSON.stringify({action:'insight',members:[1,2],content:'x',reason:'y'}),group));
   assert.throws(()=>curatorDecision(JSON.stringify({action:'merge',members:[1,3],content:'x',reason:'y'}),group));
   assert.equal(curatorDecision(JSON.stringify({action:'merge',members:[1,2],content:'未核实数字 88888',reason:'整理'}),group).action,'keep');
-  inputs[0].metadata.participants=['甲'];
-  assert.notEqual(curatorCandidates(inputs)[0].id,group.id);
+  inputs[0].metadata.participants=['张三'];
+  inputs[1].metadata.participants=['QQ 12345'];
+  const nonOverlappingGroup = curatorCandidates(inputs)[0];
+  assert.equal(curatorDecision(JSON.stringify({action:'merge',members:[1,2],content:'整理后同一事项',reason:'同一事实'}),nonOverlappingGroup).action,'merge');
+  assert.notEqual(nonOverlappingGroup.id,group.id);
 });
 test('pause survives recreation, merge prunes sources (2->1), and undo restores originals before removing derivative', async () => {
   const f = fixture();

@@ -7,7 +7,6 @@ const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const ROLE_STATE_FILE = path.join(PROJECT_ROOT, 'state', 'current-role.json');
 const ROLES_DIR = path.join(PROJECT_ROOT, 'roles');
 const DEFAULT_ROLE_CARD_TEMPLATE = '【当前角色卡：{roleName}】\n{roleContent}';
-const ROLE_NAME_RE = /^[\w\u4e00-\u9fff-]{1,40}$/;
 
 export const name = 'qq-agent-presets';
 export const inject = ['settings', 'systemPrompt'];
@@ -26,9 +25,9 @@ function activeRoleCardForPrompt() {
     return '';
   }
 
-  const roleName = typeof state?.role === 'string' ? state.role : '';
+  const roleName = typeof state?.role === 'string' ? state.role.trim() : '';
   if (!roleName) return '';
-  if (!ROLE_NAME_RE.test(roleName)) {
+  if (roleName === '.' || roleName === '..' || /[\\/\0]/.test(roleName)) {
     return '【人格卡加载提示】当前选择的人格卡名称无效。请按通用数字角色定位继续，不要臆造卡片内容。';
   }
 

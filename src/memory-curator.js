@@ -103,11 +103,6 @@ export function curatorDecision(text, group) {
     if (numbers(d.content).some(value => !evidenceNumbers.has(value))) {
       return {action:'keep', content:'', reason:'提议含原始证据中未出现的长数字，保留原文。'};
     }
-    const people = group.rows.map(r => r.metadata.participants).filter(Array.isArray);
-    if (d.action === 'merge' && people.length === 2 && people.every(list => list.length) &&
-        !people[0].some(person => people[1].includes(person))) {
-      return {action:'keep', content:'', reason:'两条记忆标注的参与者没有重合，保留原文。'};
-    }
   }
   return { action:d.action, content:d.content.trim(), reason:d.reason.trim() };
 }

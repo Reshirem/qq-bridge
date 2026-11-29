@@ -452,6 +452,16 @@ test('history and sticker selection use the same typed reference', async () => {
     assert.equal(h.calls.images.at(-1), PNG_DIGEST_B);
     await call('/api/socialV2/collect-sticker', { method: 'POST', body: { key: 'group:456', messageId: 'seq:55' } });
     assert.equal(h.calls.images.at(-1), PNG_DIGEST_A);
+
+    // Own/owner stickers (isSelf=true) can be collected and default collection has no rate limit.
+    await h.handleIncomingForTest('group', 456, {
+      self_id: 42, user_id: 42, message_id: 56, sender: { card: '自己/号主' },
+      message: [{ type: 'image', data: { file: PNG_DIGEST_B, sub_type: 1 } }],
+    });
+    const third = await call('/api/socialV2/collect-sticker', { method: 'POST', body: { key: 'group:456', messageId: 'id:56' } });
+    assert.equal(third.status, 200, JSON.stringify(third.data));
+    const fourth = await call('/api/socialV2/collect-sticker', { method: 'POST', body: { key: 'group:456', messageId: 'id:55' } });
+    assert.equal(fourth.status, 200, JSON.stringify(fourth.data));
   } finally { await close(); }
 });
 

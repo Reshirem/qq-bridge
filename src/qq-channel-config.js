@@ -78,7 +78,7 @@ export function qqChannelConfig(saved = {}, changes = {}) {
   // Before the two switches were separated, disabling stickers disabled sync too.
   config.sticker.syncEnabled = settings({ syncEnabled: saved.sticker?.enabled !== false },
     saved.sticker, changes.sticker).syncEnabled;
-  config.sticker.collect = settings({ enabled: true, maxPerMinute: 2, maxPerHour: 10 },
+  config.sticker.collect = settings({ enabled: true, maxPerMinute: 0, maxPerHour: 0 },
     saved.sticker?.collect, changes.sticker?.collect);
   config.send.delayPerCharMs = Math.min(1000, config.send.delayPerCharMs);
   config.feedback.maxLength = Math.max(1, config.feedback.maxLength);

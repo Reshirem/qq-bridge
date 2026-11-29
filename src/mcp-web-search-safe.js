@@ -9,10 +9,9 @@
 //   不可用时回退 Bing（RSS 优先）。搜索词不再默认发给 Bing。
 // - `web_fetch` 仅允许 http/https：
 //   - 禁止 URL 内嵌凭据；
-//   - 禁止 localhost / .local / 私有 IP / 环回 / 链路本地 / CGNAT 等内网地址；
-//   - 域名会先做 DNS 解析并检查全部解析结果，避免解析到内网；
+//   - DNS 解析后优先 IPv4 并按解析地址故障切换，保留 Host/TLS SNI（兼容 Fake-IP 与内网/本机地址）；
 //   - 手动跟随重定向，每一跳都重新校验；
-//   - 响应体按字节流限量读取，避免超大响应拖垮进程。
+//   - 响应体按字节与 Unicode 字符上限限量读取，避免超大响应拖垮进程。
 // - 搜索结果/抓取结果作为参考信息返回，不会写入本地状态。
 import path from 'node:path';
 import { safeFetch } from './safe-fetch.js';
@@ -74,7 +73,7 @@ server.tool(
 
 server.tool(
   'web_fetch',
-  '只读抓取 HTTP(S) 网页正文，返回纯文本/HTML 前 50000 字符。禁止访问内网/本机地址，不执行任何本地操作。',
+  '只读抓取 HTTP(S) 网页正文，返回纯文本/HTML 前 50000 字符。仅支持无凭据 http(s) URL，不执行任何本地操作。',
   { url: z.string().describe('要抓取的 http(s) URL') },
   async ({ url }) => {
     try {

@@ -97,7 +97,7 @@ test('DSH fallback remains compatible, but local saves win over pending and futu
   } finally { if (restarted) await restarted.close(); await f.close(); }
 });
 
-test('test-send lists remain enforced, and invalid entries do not silently weaken them', async () => {
+test('legacy allow/deny lists stay writable for compatibility while console test-send sends directly', async () => {
   const f = await start({ config: { deny: { groups: [], private: [] } } });
   try {
     let result = await f.call('/api/whitelist', { allow: { groups: ['456', '456'], private: ['123'] }, deny: { groups: ['789'], private: [] } });
@@ -109,9 +109,9 @@ test('test-send lists remain enforced, and invalid entries do not silently weake
     assert.equal(result.status, 400);
     assert.equal(fs.readFileSync(path.join(f.h.temp, 'config.json'), 'utf8'), saved);
     assert.equal((await f.call('/api/test-send', { kind: 'group', id: '456', message: 'test' })).status, 200);
-    assert.equal((await f.call('/api/test-send', { kind: 'group', id: '789', message: 'test' })).status, 403);
-    assert.equal((await f.call('/api/test-send', { kind: 'group', id: '999', message: 'test' })).status, 403);
-    assert.equal(f.h.calls.sent.length, 1);
+    assert.equal((await f.call('/api/test-send', { kind: 'group', id: '789', message: 'test' })).status, 200);
+    assert.equal((await f.call('/api/test-send', { kind: 'group', id: '999', message: 'test' })).status, 200);
+    assert.equal(f.h.calls.sent.length, 3);
   } finally { await f.close(); }
 });
 

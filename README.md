@@ -79,7 +79,7 @@ npm install
 | `webSearch.provider` | 桥接内置搜索模块（`src/web-search.js`）后端：`auto`（默认，优先 DeepSeek、失败回退 Bing）/ `deepseek` / `bing`。注：全局 `desktop-agent` 会话现默认使用 DSH 内置 `@deepseek-ai/dsh-tool-web`（`web_search` / `web_fetch`，在 DSH「插件 → 网页搜索」配置），不再挂载旧版桥接搜索 MCP |
 | `webSearch.apiKeyEnv` / `apiKey` | 搜索凭据的环境变量名（默认 `DEEPSEEK_API_KEY`）/ 直接写死 key（不推荐）。都不设置时读 DSH 的 `$DSH_HOME/.credentials.yaml` 里同名 ref |
 | `webSearch.baseURL` / `model` / `maxUses` / `maxResults` | 搜索端点（默认 `https://api.deepseek.com/anthropic/v1`，支持 `http`/`https`，拒绝 URL 内嵌凭据）、模型（默认 `deepseek-v4-flash`）、单次搜索最多用几次工具、返回条数上限 |
-| `allow.private` / `allow.groups` | 控制台直接测试发送的目标白名单；全局数字角色会话的 QQ 工具不受其限制 |
+| `allow.private` / `allow.groups` | 旧版兼容字段（不再拦截控制台测试发送与全局数字角色） |
 | `socialV2.attentionKeywords` | 可选关键词数组。匹配群聊正文时只给全局 agent 发元数据提醒，不把正文注入提示词；空数组关闭关键词提醒 |
 | `socialV2.reminders.unreadFollowup` | 默认 `true`。单独控制未读 P1 提醒的补提醒，在进入待机且回合停稳 5 秒后检查一次、每项最多补发一次；关闭后取消定时器与待发补提醒 |
 | `socialV2.reminders` | 八类提醒与补提醒的独立开关：`private` 私聊（同时约束好友申请提醒 `friendRequest`）、`atMention` 原生 @、`reply` 回复/引用、`roleCardName` 人格卡名称、`keyword` 关键词、`poke` QQ 戳一戳功能事件、`groupFollowup` 热群跟进（4 分钟自然超时热窗）、`groupActivity` 冷群低优余光（60 秒聚合 + 20 分钟冷却，有热聊时让路）。缺省全开，受 `socialV2.enabled` 总开关控制；WebUI「QQ 消息 → 提醒与发送」保存后立即生效 |
@@ -92,9 +92,9 @@ npm install
 | `memoryOrganizer` | 休息后每日独立长期记忆整理配置（`enabled` 默认 `true`、`timeZone` 默认 `Asia/Shanghai`、`cliPath` 可选 headless CLI 覆盖） |
 | `chatLearning` | 后台黑话与表情学习开关、来源范围及批次预算；默认启用，详见 [CHAT_LEARNING.md](docs/guides/CHAT_LEARNING.md) |
 | `decision.*` | 可选的桥接侧轻量决策预筛配置（默认 `enabled: false` 且各模块 `dryRun: true`）：含 `opencode-go` / `opencode-console` / `custom` 供应商、`usageGuard`、`breakers`（400/429 统一 `5` 次 `1` 小时切兜底）、`roleProfile`（`SHA-256` 无工具 HTTP 自动提炼唤醒画像，默认 `opencode-go/gemini-4-argon`、`maxChars: 800`）与 `modules.{groupWake,memoryCurator,stickerFilter}`；密钥优先经 WebUI 写入本机 `state/decision-secrets.json`，默认自动兼容查找 `OPENCODE_API_KEY` 与 DSH 中的 `OPENCODE_GO_API_KEY`，匿名统计存于 `state/decision-metrics.json`，`groupWake.dryRun: true` 完整旁路对照轨迹滚动存于 `state/decision-group-wake-dryrun.jsonl` |
-| `deny.*` | 控制台直接测试发送的目标拒绝名单；全局数字角色会话通过桌面 QQ 通道读写 QQ |
+| `deny.*` | 旧版兼容字段（不再拦截控制台测试发送与全局数字角色）；全局数字角色会话通过桌面 QQ 通道读写 QQ |
 
-> 测试发送名单在控制台“系统运维 → 诊断与维护 → 测试发送”中配置；`allowAllWhenEmpty` 只影响对应允许名单为空时是否放行。它们不限制全局 desktop-agent；数字角色可以访问账号中的群聊和私聊。`ownerQQ` 用于识别账号和验证睡眠命令，不限制工具访问范围。QQ MCP 自动附加桥接内部凭证，令牌不暴露给模型。
+> 控制台「测试发送」仅校验目标 ID 格式与已知内部密钥/私钥防外发，不再受 `allow.*` / `deny.*` / `allowAllWhenEmpty` 拦截；这些字段与面板仅作为旧版 `config.json` 兼容保留。`ownerQQ` 用于识别账号和验证睡眠命令，不限制工具访问范围。QQ MCP 自动附加桥接内部凭证，令牌不暴露给模型。
 
 > 控制台保存 `ownerQQ` 时会在 `config.json` 写入 `ownerQQSource: "config"`，包括清空账号的情况。需要恢复旧版的 DSH 同名设置优先行为时，可从本地配置删除该字段并重启桥接；手工编辑 `ownerQQ` 时也可设置该字段以确保本地值优先。
 
@@ -216,7 +216,7 @@ npm test                                             # 全量离线回归套件�
 node scripts/privacy-scan.mjs --tracked-only         # 隐私与敏感信息扫描（防真凭据/本机路径入库）
 ```
 
-> 给 AI 代码代理的仓库级约束位于 [AGENTS.md](AGENTS.md)。若核心架构或开发门禁发生变化，请优先同步更新 `AGENTS.md`。
+> 给 AI 代码代理的仓库级约束位于 [AGENTS.md](AGENTS.md)。若核心架构或开发门禁发生变化，请优先同步更新 `AGENTS.md`；新增任何限制前请先对照 [AGENTS.md](AGENTS.md) 与 [安全基线设计边界](docs/guides/SECURITY_BASELINE.md#设计边界原则避免过度防御--防自己)，避免引入重复“防自己”或连坐卡死队列的过度防御。
 
 ## 目录结构
 
@@ -251,4 +251,4 @@ qq-bridge/
 - 角色通过 QQ 发送工具选择每条消息的内容。多条发送间隔由 `socialV2.send.delayPerCharMs` 决定，每条最多等待 1000 ms。
 - 图片、部分表情及视频画面可通过安全读取接入多模态模型（视频通过 FFmpeg 按需抽帧拼图，不包含音频轨道；其它不支持的媒体类型不做内容解析）
 - 当前桥接运行时不提供 QQ 语音发送、接收或转写能力
-- agent 的 Markdown 回复会转成纯文本（链接保留 `文字 (url)` 形式）
+- 出站消息若含明显 Markdown 语法或 `\uFFFD` 乱码，桥接会返回 `400` 打回给模型改写为纯文本重发

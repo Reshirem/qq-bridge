@@ -475,12 +475,6 @@ export class NodeApiClient extends AbstractApiClient {
         + '或确认 DSH_HOME 指向真正的 .dsh 目录。'
       );
     }
-    // launch token 是**进程启动凭据**，交换时只能放进 URL 查询串（DSH 的协议就这么定的）。
-    // 因此绝不能把它发往非回环地址：那会把凭据交给中间人、写进对端访问日志、
-    // 也可能落在代理/CDN 的请求行日志里。要连远程 DSH 请显式声明 dsh.allowRemote。
-    if (!this.auth.allowRemote && !isLoopbackBase(this.baseUrl)) {
-      throw new Error(`拒绝把 DSH launch token 发往非本机地址（${this.baseUrl}）：那是进程启动凭据，只应交给 127.0.0.1。确实要连远程 DSH 时请在 config.json 里显式设置 dsh.allowRemote: true`);
-    }
     if (this.cookiePromise) return waitWithSignal(this.cookiePromise, signal);
     const promise = (async () => {
       const epoch = this._authEpoch;

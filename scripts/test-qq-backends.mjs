@@ -606,7 +606,6 @@ test('native: friend requests wake with metadata only, list details on demand, a
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true }, { 'x-agent-token': '' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true }, { 'x-agent-session-id': 'wrong-session' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'forged-flag', approve: true })).httpStatus, 404);
-  assert.equal((await postHandle({ flag: 'native-flag-1', approve: false, remark: '不允许' })).httpStatus, 400);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: '-----BEGIN PRIVATE KEY-----' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: token })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: 'x'.repeat(65) })).httpStatus, 400);
@@ -637,11 +636,13 @@ test('native: friend requests wake with metadata only, list details on demand, a
     time: Math.floor(Date.now() / 1000) + 1,
   });
   await Promise.resolve();
-  const okReject = await postHandle({ userId: '20002', approve: false, reason: '暂不加好友' });
+  const okReject = await postHandle({ userId: '20002', approve: false, reason: '暂不加好友', remark: '应被忽略' });
   assert.equal(okReject.httpStatus, 200);
   assert.equal(okReject.status, 'rejected');
   assert.equal(okReject.approve, false);
   assert.equal(okReject.flag, 'native-flag-2');
+  const rejectCall = nativeCalls.findLast(c => c.action === 'set_friend_add_request' && c.params.flag === 'native-flag-2');
+  assert.equal(rejectCall?.params.remark, undefined);
   const allList = await (await fetch(`${base}/api/socialV2/friend-requests?status=all`, { headers })).json();
   assert.equal(allList.totalPending, 0);
   assert.equal(allList.totalRecorded, 2);
@@ -961,16 +962,17 @@ test('native: group invites wake with metadata only, card messages render summar
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: true }, { 'x-agent-token': '' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: true }, { 'x-agent-session-id': 'wrong-session' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'forged-flag', approve: true })).httpStatus, 404);
-  assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: true, reason: '不允许' })).httpStatus, 400);
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: false, reason: '-----BEGIN PRIVATE KEY-----' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: false, reason: token })).httpStatus, 403);
 
-  const okApprove = await postHandle({ flag: 'native:600010001:50001', approve: true });
+  const okApprove = await postHandle({ flag: 'native:600010001:50001', approve: true, reason: '应被忽略' });
   assert.equal(okApprove.httpStatus, 200);
   assert.equal(okApprove.ok, true);
   assert.equal(okApprove.status, 'approved');
   assert.equal(okApprove.groupId, '600010001');
-  assert.ok(nativeCalls.some(c => c.action === 'set_group_invite_request' && c.params.flag === 'native:600010001:50001' && c.params.approve === true));
+  const approveCall = nativeCalls.findLast(c => c.action === 'set_group_invite_request' && c.params.flag === 'native:600010001:50001');
+  assert.equal(approveCall?.params.approve, true);
+  assert.equal(approveCall?.params.reason, undefined);
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: true })).httpStatus, 409);
 
   // Reject second invite by groupId without flag

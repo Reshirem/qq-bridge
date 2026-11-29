@@ -177,31 +177,25 @@ test('native: route sends group/private pokes even with incoming poke reminders 
   ]);
 });
 
-test('route rejects invalid targets, nonmembers and missing/wrong credentials before sending', async t => {
-  const {post, calls, h} = await routeFixture(t);
+test('route rejects invalid targets and missing/wrong credentials before sending', async t => {
+  const {post, calls} = await routeFixture(t);
   for (const body of [
     {key:'group:456'}, {key:'group:456', targetUserId:'-1'}, {key:'private:123', targetUserId:'999'},
     {key:'group:456', targetUserId:'9007199254740993'},
   ]) assert.equal((await post(body)).status, 400, JSON.stringify(body));
   assert.equal((await post({key:'private:9007199254740993'})).status, 403, 'invalid key is rejected at the session policy boundary');
-  assert.equal((await post({key:'group:456', targetUserId:'999'})).status, 403);
   for (const token of ['', 'invalid']) assert.equal((await post({key:'private:123'}, {'x-agent-token':token})).status, 403);
   assert.equal((await post({key:'private:123'}, {'x-agent-session-id':'wrong-session'})).status, 403);
-  h.bot.getGroupMemberList = async () => { throw Error('群成员查询失败'); };
-  const result = await post({key:'group:456', targetUserId:'123'});
-  assert.equal(result.status, 403); assert.match(result.error, /群成员查询失败/);
   assert.equal(calls.length, 0);
 });
 
-test('route refuses an account switch while awaiting group membership', async t => {
+test('route sends group pokes directly without querying group member list', async t => {
   const {post, calls, h} = await routeFixture(t);
-  h.bot.getGroupMemberList = async () => {
-    h.bot.account = '43'; h.bot.emit('open');
-    return [{user_id:'123'}];
-  };
-  const result = await post({key:'group:456', targetUserId:'123'});
-  assert.equal(result.status, 500); assert.match(result.error, /账号已切换/);
-  assert.equal(calls.length, 0);
+  h.bot.getGroupMemberList = async () => { throw Error('成员列表查询不应阻断戳一戳'); };
+  const result = await post({key:'group:456', targetUserId:'999'});
+  assert.equal(result.status, 200);
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [{action:'group_poke', params:{group_id:456, user_id:999}}]);
 });
 
 test('route reports a backend failure and does not update successful action state', async t => {

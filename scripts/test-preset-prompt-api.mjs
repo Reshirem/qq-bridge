@@ -91,6 +91,10 @@ test('the role card provider honors an empty or custom template', async () => {
     assert.equal(provider(), '');
     fs.writeFileSync(stateFile, JSON.stringify({ role: 'test', roleCardTemplate: 'hello {roleName}' }));
     assert.equal(provider(), 'hello test');
+    const customName = '小鲸鱼 (日常 v2.0・テスト)';
+    fs.writeFileSync(path.join(temp, 'roles', `${customName}.md`), 'custom card content');
+    fs.writeFileSync(stateFile, JSON.stringify({ role: customName, roleCardTemplate: '[{roleName}] {roleContent}' }));
+    assert.equal(provider(), `[${customName}] custom card content`);
   } finally {
     const target = path.resolve(temp);
     if (path.dirname(target) !== path.resolve(os.tmpdir()) || !path.basename(target).startsWith('qq-role-template-')) {
@@ -98,4 +102,31 @@ test('the role card provider honors an empty or custom template', async () => {
     }
     fs.rmSync(target, { recursive: true, force: true });
   }
+});
+
+test('role management APIs accept unrestricted role names while rejecting path traversal', async () => {
+  const h = await bridgeHarness();
+  const server = h.startConsoleServer();
+  if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (route, body) => {
+    const response = await fetch(base + route, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'x-console-token': 'fixture-console-token', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const name = '小鲸鱼 (日常 v2.0・テスト) - ultra long role name exceeding forty characters';
+    const created = await call('/api/roles/create', { name, content: 'Role card body' });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    const read = await call(`/api/roles/content?name=${encodeURIComponent(name)}`);
+    assert.equal(read.status, 200);
+    assert.equal(read.body.content, 'Role card body');
+    const selected = await call('/api/role', { role: name });
+    assert.equal(selected.status, 200);
+    assert.equal(selected.body.role, name);
+    assert.equal((await call('/api/roles/create', { name: '../escape', content: 'x' })).status, 400);
+  } finally { await new Promise((resolve) => server.close(resolve)); await h.close(); }
 });

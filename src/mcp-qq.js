@@ -10,8 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 // 出站文本的已知内部令牌/私钥与 Markdown/乱码拦截统一由桥接 API 负责：
-// 所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现或维护启发式拦截。
-import { SENSITIVE_RE } from './sensitive.js';
+// 所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现或维护出站过滤。
 import { serializeModelData } from './qq-model-view.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -596,9 +595,8 @@ if (cfg.socialV2?.tools?.friendRequests !== false) {
         const cleanFlag = flag != null ? String(flag).trim() : '';
         const cleanUserId = userId !== undefined && userId !== null ? String(userId).trim() : '';
         if (!cleanFlag && !cleanUserId) throw new Error('flag 和 userId 至少需要提供一个');
-        const cleanRemark = remark != null ? String(remark).trim() : '';
-        const cleanReason = reason != null ? String(reason).trim() : '';
-        if (!approve && cleanRemark) throw new Error('拒绝好友申请时不能设置备注 remark');
+        const cleanRemark = approve && remark != null ? String(remark).trim() : '';
+        const cleanReason = !approve && reason != null ? String(reason).trim() : '';
         const payload = {
           approve,
           ...(cleanFlag ? { flag: cleanFlag } : {}),
@@ -656,8 +654,7 @@ if (cfg.socialV2?.tools?.groupInvites !== false) {
         const cleanFlag = flag != null ? String(flag).trim() : '';
         const cleanGroupId = groupId !== undefined && groupId !== null ? String(groupId).trim() : '';
         if (!cleanFlag && !cleanGroupId) throw new Error('flag 和 groupId 至少需要提供一个');
-        const cleanReason = reason != null ? String(reason).trim() : '';
-        if (approve && cleanReason) throw new Error('同意群邀请时不需要拒绝理由 reason');
+        const cleanReason = !approve && reason != null ? String(reason).trim() : '';
         const payload = {
           approve,
           ...(cleanFlag ? { flag: cleanFlag } : {}),
@@ -995,7 +992,7 @@ if (cfg.socialV2?.tools?.sendSticker !== false) {
 if (cfg.socialV2?.tools?.collectSticker !== false) {
   server.tool(
     'qq_collect_sticker',
-    '收藏当前会话里别人发的一张表情/图片到你的 QQ 收藏表情。messageId 使用 id:QQ消息ID 或 seq:本地序号，值可从 qq_get_unread_messages / qq_get_conversation_history 获取。注意：不要频繁收藏，只在真的觉得有意思/好用/戳中你时才收藏；收藏后你可以在 qq_list_stickers 里看到并继续使用。',
+    '收藏当前会话里的一张表情/图片到你的 QQ 收藏表情（群友或自己账号发的图均可）。messageId 使用 id:QQ消息ID 或 seq:本地序号，值可从 qq_get_unread_messages / qq_get_conversation_history 获取。收藏后你可以在 qq_list_stickers 里看到并继续使用。',
     {
       key: z.string().describe('目标 QQ 会话 key，格式 group:群号 或 private:QQ号'),
       messageId: z.string().describe('消息定位：id:<QQ消息ID> 或 seq:<本地序号>（带 @缓存标识时完整保留）')

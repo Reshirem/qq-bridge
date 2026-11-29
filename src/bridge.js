@@ -451,16 +451,8 @@ function listRoles() {
 // ── 人格文件读写 ────────────────────────────────────────────────────────────
 // 当前人格卡由 qq-agent-presets 的 system-prompt 变量提供到 DSH persona 固定前缀。
 const ROLES_DIR = path.join(ROOT, 'roles');
-const ROLE_NAME_MAX = 40;
 const ROLE_SOFT_RECOMMENDED_CHARS = 6000;
 const ROLE_RESERVED_NAMES = new Set(['README']);
-// Windows 保留设备名：roles/CON.md 这类路径会被系统当成设备而不是文件，
-// 写入会失败甚至挂起，因此在人格名层面直接拒绝。
-const WINDOWS_RESERVED_NAMES = new Set([
-  'CON', 'PRN', 'AUX', 'NUL',
-  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
-  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
-]);
 
 function roleFilePath(name) {
   return path.join(ROLES_DIR, name + '.md');
@@ -536,10 +528,11 @@ function roleSummaries() {
 
 function validateRoleName(raw) {
   const name = sanitizeRoleName(raw);
-  if (!name) throw new Error('人格名不能为空（仅限中文 / 字母 / 数字 / 横线）');
-  if (name.length > ROLE_NAME_MAX) throw new Error(`人格名过长（最多 ${ROLE_NAME_MAX} 字）`);
+  if (!name) throw new Error('人格名不能为空');
+  if (name === '.' || name === '..' || /[\\/\0]/.test(name)) {
+    throw new Error('人格名不能包含路径分隔符或特殊路径符号');
+  }
   if (ROLE_RESERVED_NAMES.has(name)) throw new Error(`「${name}」是保留名称`);
-  if (WINDOWS_RESERVED_NAMES.has(name.toUpperCase())) throw new Error(`「${name}」是系统保留名称（Windows 设备名），请换一个`);
   return name;
 }
 
@@ -768,7 +761,7 @@ function writeRoleState(role) {
   });
 }
 function sanitizeRoleName(name) {
-  return String(name ?? '').replace(/[^\w\u4e00-\u9fff-]/g, '');
+  return String(name ?? '').trim();
 }
 
 // ownerQQ 关系对象账号规范化：空值=未设置；必须是正整数 QQ 号。
@@ -824,8 +817,6 @@ function loadConfig() {
       authToken: '',
       authHeader: 'authorization',
       authPrefix: 'Bearer',
-      // 是否允许把 DSH launch token 发往非回环地址（默认 false：那是进程启动凭据）
-      allowRemote: false,
       ...(file.dsh ?? {})
     },
     qqBackendSince: Number(file.qqBackendSince) || 0,
@@ -1604,14 +1595,17 @@ async function main() {
 
   const stickerKeyFile = path.join(A_MEMORIX_STATE_DIR, 'secrets', 'sticker-api-key');
   let stickerApiKey = '';
+  let stickerGatewayBaseUrl = '';
   let stickerGateway;
   function getStickerGateway() {
     try {
       const key = fs.readFileSync(stickerKeyFile, 'utf8').trim();
       if (!key) return null;
-      if (key !== stickerApiKey) {
+      const baseUrl = String(cfg.memory?.baseUrl || 'http://127.0.0.1:8080').trim();
+      if (key !== stickerApiKey || baseUrl !== stickerGatewayBaseUrl) {
         stickerApiKey = key;
-        stickerGateway = createAMemorixGateway({ enabled: true, baseUrl: 'http://127.0.0.1:8080', namespace: STICKER_NAMESPACE, apiKey: key }, { stickerIndex: true });
+        stickerGatewayBaseUrl = baseUrl;
+        stickerGateway = createAMemorixGateway({ enabled: true, baseUrl, namespace: STICKER_NAMESPACE, apiKey: key }, { stickerIndex: true });
       }
       return stickerGateway;
     } catch (error) {
@@ -1797,7 +1791,6 @@ async function main() {
     const assertSendAllowed = captureSendGuard(key);
     const found = await findQQMediaMessage(key, messageRef);
     if (!found) throw new Error('找不到这条消息，请确认 messageId/seq 有效且属于当前会话');
-    if (found.isSelf) throw new Error('不能收藏自己发的表情，只能收藏群友发的');
     const mediaList = Array.isArray(found.media) ? found.media : [];
     const media = mediaList.find((item) => ['image', 'sticker', 'face'].includes(item?.kind));
     if (!media) {
@@ -1808,7 +1801,7 @@ async function main() {
     }
     let file = '';
     if (media?.kind === 'image' || media?.kind === 'sticker') {
-      // 取图片字节转 base64 后入库，避免原图直链失效并防止 SSRF/本地文件越权读取。
+      // 取图片字节转 base64 后入库，避免原图直链失效并防止任意本地文件读取。
       const img = await fetchOneBotImage(media);
       if (img?.buffer) {
         file = 'base64://' + img.buffer.toString('base64');
@@ -1834,18 +1827,13 @@ async function main() {
     return { emojiId, entry: entry || null };
   }
 
-  if (!cfg.allow.private.length && !cfg.allow.groups.length) {
-    log(`控制台测试发送的允许名单为空：${cfg.allowAllWhenEmpty ? '未被拒绝的目标可以发送' : '所有目标均无法发送'}；此设置不限制全局数字角色的 QQ 工具。`);
-  }
   // DSH 侧
   const api = new NodeApiClient(cfg.dsh.baseUrl, undefined, {
     token: cfg.dsh.authToken,
     // true=用户在 config.json 里显式填的；false=从日志猜的。猜来的不优先于离线铸造。
     tokenExplicit: cfg.dsh.authTokenExplicit === true,
     header: cfg.dsh.authHeader,
-    prefix: cfg.dsh.authPrefix,
-    // 默认只允许把 launch token 交给回环地址；远程 DSH 需要显式 opt-in（见 dsh-client.ensureAuth）。
-    allowRemote: cfg.dsh.allowRemote === true
+    prefix: cfg.dsh.authPrefix
   });
   const dshMcp = createDshMcpManagement({ api, sanitize: redactSensitiveText });
   process.once('exit', () => dshMcp.close());
@@ -4372,9 +4360,11 @@ async function main() {
         }
         if (req.method === 'POST' && url.pathname === '/api/role') {
           const body = await readBody();
-          if (body.role && typeof body.role === 'string') {
-            const name = sanitizeRoleName(body.role);
-            if (!fs.existsSync(path.join(ROOT, 'roles', name + '.md'))) {
+          if (body.role && typeof body.role === 'string' && body.role.trim()) {
+            let name;
+            try { name = validateRoleName(body.role); }
+            catch (error) { sendJson({ ok: false, error: error.message }, 400); return; }
+            if (!fs.existsSync(roleFilePath(name))) {
               sendJson({ ok: false, error: `角色「${name}」不存在（roles/${name}.md）` }, 400);
               return;
             }
@@ -4400,7 +4390,7 @@ async function main() {
             roles: summaries.map((role) => role.name),
             summaries,
             current: rs.role ?? null,
-            limits: { nameMax: ROLE_NAME_MAX, recommendedChars: ROLE_SOFT_RECOMMENDED_CHARS },
+            limits: { recommendedChars: ROLE_SOFT_RECOMMENDED_CHARS },
           });
           return;
         }
@@ -5256,7 +5246,7 @@ async function main() {
           sendJson({ ok: true, token: newToken, generated });
           return;
         }
-        // ── 测试发送消息（强制走白名单校验） ───────────────────────────────────
+        // ── 测试发送消息 ─────────────────────────────────────────────────────────
         if (req.method === 'POST' && url.pathname === '/api/test-send') {
           const body = await readBody();
           const kind = body.kind === 'private' ? 'private' : 'group';
@@ -5265,7 +5255,6 @@ async function main() {
           if (!Number.isFinite(id) || id <= 0) { sendJson({ ok: false, error: '目标 id 无效' }, 400); return; }
           if (!message) { sendJson({ ok: false, error: '消息不能为空' }, 400); return; }
           if (containsKnownSecret(message, knownRuntimeSecrets())) { sendJson({ ok: false, error: '消息包含内部令牌或私钥，已阻止发送' }, 403); return; }
-          if (!allowed(kind, id, cfg)) { sendJson({ ok: false, error: `目标不在白名单内（${kind} ${id}），请先加入白名单` }, 403); return; }
 
           try {
             const safeMessage = redactKnownTokensOnly(message);
@@ -5906,15 +5895,10 @@ async function main() {
             sendJson({ ok: false, error: '私聊戳一戳的 targetUserId 必须与当前私聊对象一致' }, 400);
             return;
           }
-          // 群聊必须确认目标确实是本群成员；私聊只操作当前对象。
           const sendGuard = captureSendGuard(key);
-          if (kind === 'group') {
-            const memberError = await assertGroupMember(id, targetUserId);
-            if (memberError) { sendJson({ ok: false, error: memberError }, 403); return; }
-          }
           const st = getSocialV2State(key);
           const now = Date.now();
-          // 成员校验是异步的；发送前确认 QQ 账号和全局会话凭证没有切换。
+          // 私聊在异步 UID 解析前后确认 QQ 账号和全局会话凭证没有切换。
           try {
             sendGuard();
             if (kind === 'group') {
@@ -5984,8 +5968,8 @@ async function main() {
             sendJson({ ok: false, error: 'userId 必须是正整数 QQ 号' }, 400);
             return;
           }
-          const remark = body.remark == null ? '' : String(body.remark).trim();
-          const reason = body.reason == null ? '' : String(body.reason).trim();
+          const remark = approve && body.remark != null ? String(body.remark).trim() : '';
+          const reason = !approve && body.reason != null ? String(body.reason).trim() : '';
           if (/[\u0000-\u001f\u007f]/.test(remark) || /[\u0000-\u001f\u007f]/.test(reason)) {
             sendJson({ ok: false, error: 'remark 或 reason 不能包含换行或控制字符' }, 400);
             return;
@@ -5996,10 +5980,6 @@ async function main() {
           }
           if (reason.length > 100) {
             sendJson({ ok: false, error: 'reason 长度不能超过 100 个字符' }, 400);
-            return;
-          }
-          if (!approve && remark) {
-            sendJson({ ok: false, error: '拒绝好友申请时不能设置备注 remark' }, 400);
             return;
           }
           if ((remark && containsKnownSecret(remark, knownRuntimeSecrets()))
@@ -6138,17 +6118,13 @@ async function main() {
             sendJson({ ok: false, error: 'groupId 必须是正整数群号' }, 400);
             return;
           }
-          const reason = body.reason == null ? '' : String(body.reason).trim();
+          const reason = !approve && body.reason != null ? String(body.reason).trim() : '';
           if (/[\u0000-\u001f\u007f]/.test(reason)) {
             sendJson({ ok: false, error: 'reason 不能包含换行或控制字符' }, 400);
             return;
           }
           if (reason.length > 100) {
             sendJson({ ok: false, error: 'reason 长度不能超过 100 个字符' }, 400);
-            return;
-          }
-          if (approve && reason) {
-            sendJson({ ok: false, error: '同意群邀请时不需要拒绝理由 reason' }, 400);
             return;
           }
           if (reason && containsKnownSecret(reason, knownRuntimeSecrets())) {
@@ -7452,7 +7428,6 @@ async function main() {
 
   function safeCardCoverError(error) {
     const text = String(error?.message ?? '');
-    if (text.includes('禁止访问内网') || text.includes('解析到内网')) return '封面地址属于内网或本机受限地址';
     if (text.includes('URL 无效') || text.includes('仅允许 http/https') || text.includes('凭据')) return '封面地址格式无效';
     if (text.includes('图片超过大小限制')) return text;
     if (text.includes('不是有效图片')) return '封面返回内容不是有效图片';
@@ -10487,25 +10462,6 @@ async function main() {
 
   if (!cfg.socialV2.enabled) clearQueuedQQAttention();
 
-  // 群成员集合校验：戳一戳目标必须是本群成员。
-  // 不校验的话，群友只要让 AI 传一个任意 QQ 号，桥接就会发送 group_poke，
-  // 等于把机器人账号变成任意 QQ 号的探测/骚扰工具（工具描述里承诺了白名单约束）。
-  async function assertGroupMember(groupId, userId) {
-    const gid = String(groupId);
-    const uid = String(userId);
-    let list;
-    try {
-      list = await bot.getGroupMemberList(Number(gid));
-    } catch (error) {
-      // 成员查询失败时拒绝发送，不绕过校验。
-      return `无法获取群 ${gid} 的成员列表：${error?.message ?? error}`;
-    }
-    const members = Array.isArray(list) ? list : (list?.data ?? []);
-    const ids = new Set(members.map((m) => String(m?.user_id ?? '')).filter(Boolean));
-    if (!ids.size) return `群 ${gid} 的成员列表为空，无法校验戳一戳目标`;
-    return ids.has(uid) ? null : `QQ ${uid} 不是群 ${gid} 的成员，已拒绝戳一戳`;
-  }
-
   async function fetchSingleQQRow(kind, convId, messageId) {
     const cleanId = qqMessageId(messageId);
     if (!cleanId) return null;
@@ -10769,13 +10725,12 @@ async function main() {
     try {
       const selected = readRoleState()?.role;
       if (typeof selected !== 'string' || !selected.trim()) return [];
-      const name = selected.trim();
-      const safeName = sanitizeRoleName(name);
-      if (!safeName || safeName !== name || safeName.includes('..')) return [];
+      const name = sanitizeRoleName(selected);
+      if (!name || name === '.' || name === '..' || /[\\/\0]/.test(name)) return [];
       const rolesRoot = path.resolve(ROLES_DIR);
-      const roleFile = path.resolve(rolesRoot, safeName + '.md');
+      const roleFile = path.resolve(rolesRoot, name + '.md');
       if (!roleFile.startsWith(rolesRoot + path.sep) || !fs.existsSync(roleFile)) return [];
-      return [safeName];
+      return [name];
     } catch {
       return [];
     }
