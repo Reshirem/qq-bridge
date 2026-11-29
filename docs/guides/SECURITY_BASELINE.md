@@ -4,7 +4,7 @@
 >
 > 维护规则：任何改动如果改变了下面任一条目，**必须在同一个 PR 里更新本文**。
 >
-> 当前运行时只有一个全局 `desktop-agent` 会话。桥接通过 Windows 桌面 QQ 本地通道（`NativeQQ` + `openNativeReminders`）接收与发送消息，按需从桌面 QQ 原库查询正文，只把私聊、原生 @、已验证回复/引用、当前选中人格卡名称、配置关键词及发给当前账号的 QQ 戳一戳功能事件作为**不含正文的元数据提醒**。WebUI 可启动、提交任务或持久停止。每个活动回合应以 `agent_rest`（或 `qq_agent_rest`）收尾；它结束当前模型回合，但不限制后续工具调用。用户在 DSH 对话中发消息、有效 QQ 提醒或 WebUI 任务可提前结束普通休息并唤醒一轮；未调用休息工具的正常完成回合首次立即发收尾提醒、连续遗漏与异常回合按指数退避（最高间隔 30 分钟）；睡眠（`sleeping`）与 WebUI 停止态（`stopped`）抑制自动提醒唤醒。全局主体可使用完整 `mcp__qq__*` 工具集、可选 `mcp__qq-memory__*` 记忆工具、DSH 内置网页工具及 `dsh-computer-use-win`，其凭证与当前全局会话绑定，可访问账号内任意合法 QQ 会话 key。桥接 API 发送执行内容检查和审计；GUI 操作不经过这些 API 检查。逐 QQ DSH 映射、单会话令牌、SnowLuma/OneBot 支持与旧控制入口已移除。
+> 当前运行时只有一个全局 `desktop-agent` 会话。桥接通过 Windows 桌面 QQ 本地通道（`NativeQQ` + `openNativeReminders`）接收与发送消息，按需从桌面 QQ 原库查询正文，只把私聊、原生 @、已验证回复/引用、当前选中人格卡名称、配置关键词及发给当前账号的 QQ 戳一戳功能事件作为**不含正文的元数据提醒**。WebUI 可启动、提交任务或持久停止。每个活动回合可用 `agent_rest`（或 `qq_agent_rest`）结束当前模型回合，正常完成未调用时默认进入 30 分钟自运转待机；二者均不限制后续工具调用。用户在 DSH 对话中发消息、有效 QQ 提醒或 WebUI 任务可提前结束普通待机并唤醒一轮；异常中断或失败回合按指数退避（最高间隔 30 分钟）；睡眠（`sleeping`）与 WebUI 停止态（`stopped`）抑制自动提醒唤醒。全局主体拥有完整的 DSH 已注册工具（含 shell/文件/子代理/自装 MCP、`mcp__qq__*`、可选 `mcp__qq-memory__*`、内置网页工具与 `dsh-computer-use-win`）；`qq-tool-restrict.mjs` 只把 `mcp__qq__*` 绑定到当前全局会话，不限制其他工具，桥接 API 发送执行已知内部密钥/PEM 私钥外发检查、Markdown/乱码检查和审计（群聊支持 `@all`）；GUI 操作不经过这些 API 检查。逐 QQ DSH 映射、单会话令牌、SnowLuma/OneBot 支持与旧控制入口已移除。
 
 ---
 
@@ -13,10 +13,10 @@
 | 威胁主体 | 能力假设 | 我们不防的 |
 | --- | --- | --- |
 | **QQ 群友 / 陌生人** | 能给机器人发任意文本、图片、表情、戳一戳、合并转发；能尝试提示注入 | 他们能看到的公开信息 |
-| **被注入的模型** | 会尝试调用任意工具名、传任意参数、尝试外发本机内容 | —— |
+| **被注入的模型 / 异常输出** | 可能误发格式异常文本、暴露已知内部凭据，或在第三方误导下跨会话引用内容 | 个人桌面场景下主会话自由使用的本机与 DSH 工具（行为约束由固定前缀与提示词边界承担）；后台批处理任务则保持严格工具隔离 |
 | **本机其他用户** | 能登录同一台机器，能读文件系统 | 文件访问由操作系统和用户配置的目录权限决定；桥接不自动收紧 ACL |
 | **本机其他进程 / 浏览器页面** | 能访问 `127.0.0.1`，能构造任意 HTTP 请求 | 已能读写本项目 `state/` 的主体 |
-| **DSH 侧 desktop-agent** | 由 WebUI 任务、用户在 DSH 对话中的直接消息或 QQ 元数据提醒启动；每轮以 `agent_rest` 收尾 | 对任意 UI 动作的应用级授权；GUI 操作不经桥接 API 审计 |
+| **DSH 侧 desktop-agent** | 个人本机可信数字角色，由 WebUI 任务、用户在 DSH 对话中的直接消息或 QQ 元数据提醒启动；已启用全部 DSH/本机能力 | 对任意 UI 动作或主会话本机工具的应用级权限拦截；GUI 操作不经桥接 API 审计 |
 
 **不在此模型的范围内**：QQ 账号本身被盗、桌面 QQ 客户端自身安全缺陷、DSH 本体漏洞、操作系统级攻击者。这些情况下本项目无法提供额外保护，README 中已声明。
 
@@ -31,7 +31,7 @@
 | 管理端测试发送白名单 | `src/bridge.js` `allowed()` | 控制台直接测试发送时使用 `allow` / `deny` 配置；全局 `desktop-agent` 的合法 QQ key 不受该列表限制 |
 | 全局会话令牌与 Session ID 绑定 | `isDesktopAgentToken()`、`src/mcp-qq.js`、`qq-tool-restrict.mjs` | MCP 从 `state/desktop-agent.json` 自动读取并附加桥接内部 `x-agent-token` 与 `x-agent-session-id`；`qq-tool-restrict.mjs` 在 `tools/pre-execute` 校验 `exec.agent.id === state.sessionId`，桥接对 `/api/desktop-agent/owner-identity`、`/api/socialV2/*`、`/api/send/*`、`/api/images/*` 同步校验令牌与当前 `desktopAgentSessionId` 一致；QQ key 须匹配 `^(group\|private):\d+$` |
 | 唤醒与可见性 | `src/autonomy-policy.js` + `handleIncoming()` | 私聊、原生 @ 机器人、已验证回复/引用、当前选中人格卡名称、`socialV2.attentionKeywords` 和发给当前账号的 QQ 戳一戳功能事件只发元数据提醒。普通群消息可按来源查历史；正文由全局 agent 主动读，无周期模型心跳 |
-| 全局生命周期 | `state/desktop-agent.json` + `agent_rest` + WebUI stop | `active` 回合最后调用 `agent_rest` 后休息 1 至 15 分钟（默认 5 分钟）；用户在 DSH 对话中发消息、WebUI 提交任务或有效 QQ 提醒可提前结束休息。正常完成漏调休息工具时首次立即提醒，连续遗漏与异常回合按 1、2、4、8、16 分钟退避（随后最长每 30 分钟），休息期间不运行异常退避。WebUI Stop 取消当前/排队 DSH 工作并持久关闭自动恢复；只有 WebUI 手动启动/提交任务清除停止态 |
+| 全局生命周期 | `state/desktop-agent.json` + `agent_rest` + WebUI stop | `active` 回合正常完成且未调用 `agent_rest` 时，桥接自动进入默认 30 分钟（`desktopAgent.rest.defaultMs`，可配置）的后台自运转待机，不再发 `missing-rest` 催促；也可按需调用可选 `agent_rest` 自定义 1 分钟至 4 小时待机（`desktopAgent.rest.maxMs` 上限 8 小时）。用户在 DSH 对话中发消息、WebUI 提交任务或有效 QQ 提醒可提前结束待机；异常中断或失败回合按 1、2、4、8、16 分钟指数退避（随后最长每 30 分钟），待机期间不运行异常退避。WebUI Stop 取消当前/排队 DSH 工作并持久关闭自动恢复；只有 WebUI 手动启动/提交任务清除停止态 |
 | 配置失败 | `loadConfig()` | `config.json` 缺失/解析失败，或显式设置了已移除的非 `native` `qqBackend` → **fail-fast 退出**（不是“用默认值继续跑”） |
 | QQ 关系对象标记 | `handleIncoming()`、`withCurrentOwnerIdentity()` | 消息发送者 ID 取 `event.user_id`，缺失时回退 `event.sender.user_id`；仅当 `ownerQQ` 已配置且对方发送者 QQ 号相同才标记为 owner。显示名称不参与身份判断；关系称谓由人格卡及双方表达决定。该账号仅被授权通过纯文本私聊 `/睡觉` 和 `/起床` 控制睡眠，不授予其他管理权限；群消息和引用、转发等非纯文本消息不触发命令 |
 
@@ -41,18 +41,19 @@
 
 | 机制 | 位置 | 行为 |
 | --- | --- | --- |
-| 主会话预设工具守卫 | `plugins/qq-agent-presets/qq-tool-restrict.mjs`（唯一权威实现） | 唯一 `desktop-agent` 开放 `mcp__wincu__*`、完整 `mcp__qq__*` QQ 工具、`mcp__qq-memory__*` 记忆工具、可选已启用的 `maa_*` 游戏工具，以及 DSH 原生 `web_search` / `web_fetch`。`ask_user_question` / `todo_write` 不由 preset 挂载且不在工具白名单中；shell、通用文件、子代理和 Harness 管理工具一律拒绝 |
+| 主会话工具会话绑定 | `plugins/qq-agent-presets/qq-tool-restrict.mjs`（唯一权威实现） | 主 `desktop-agent` 预设工具完全开放：不调用 `tools.restrict()` 隐藏工具，也不注册 `tools.guard()` 拦截 shell、通用文件、子代理、用户自装 MCP、`mcp__wincu__*`、DSH 原生 `web_search` / `web_fetch`、`mcp__qq__*`、`mcp__qq-memory__*` 或可选 `maa_*` 工具。`qq-tool-restrict.mjs` 仅保留 `tools/pre-execute` 钩子校验 `mcp__qq__*` 的调用方 `exec.agent.id === state.sessionId`，防止其他无关 DSH 会话借用 QQ 工具凭据 |
 | 后台黑话/表情学习与商城整包分析工具面 | `background-tools.mjs`、`src/learning-tool-guard.mjs`、`src/mcp-learning-images.js` | 允许在主角色未读取消息时分析有界的新消息批次或管理员收录的商城表情包。Host `chat-learning` / `market-analysis` preset 与隔离 headless 回退均只暴露本批图片工具 `learning_images`；桥接通过控制台鉴权和执行会话 ID 查找内存中的图片批次，批次结束即解绑。模型输出仅作为结构化数据校验：黑话证据须来自本批原文（仅归一化大小写、NFKC 与空白，不改写证据原文），图片编号须来自本批清单。不能向 QQ 发消息或控制主会话 |
-| 旧记忆回顾 | `src/memory-curator.js`、`plugins/qq-agent-presets/memory-curator.mjs`、`curator-tool-guard.mjs` | 模型只接收同来源候选原文，Host 和 headless 均禁止执行工具。桥接核对原文版本，经 Gateway 保存可撤销的派生记录；回顾控制仅限鉴权控制台。 |
+| 旧记忆回顾 | `src/memory-curator.js`、`plugins/qq-agent-presets/memory-curator.mjs`、`curator-tool-guard.mjs` | 模型只接收同来源候选原文，Host 和 headless 均禁止执行工具。桥接核对原文版本，经 Gateway 保存可撤销的派生记录（含明确二选一淘汰与控制台一键还原）；回顾控制仅限鉴权控制台。 |
+| 桥接侧决策预筛与唤醒画像提炼 | `src/decision-client.js`、`src/decision-service.js` | 仅在控制台显式启用时工作并强制故障放行；P1 强召唤绝不经此过滤，主会话唤醒提示仍不含正文，角色画像提炼走无工具 OpenAI HTTP 直连并发送真实客户端头（`qq-bridge/1.0`，绝不伪装外部客户端）；System One `choice` 响应做严格白名单校验（HTTP `200` 缺字段视为策略拦截而非放行），`state/decision-metrics.json` 仅存匿名计数不含聊天正文或密钥；仅当 `groupWake.dryRun: true` 时在 `state/decision-group-wake-dryrun.jsonl`（滚动上限 500 条、`mode: 0o600`）落盘经脱敏且不含原始图片 Base64 的完整旁路对照轨迹，`dryRun: false` 时禁止写入正文 |
 | 独立记忆整理工具面 | `background-tools.mjs`、`memoryOrganizerPatchText()`、`src/memory-organizer-tool-guard.mjs` | 整理输入视为不可信资料，只采用主会话已保存的可见证据（`session/page` + `readThroughSeq`）。Host `memory-organizer` preset 与隔离 headless 回退严格限于五个记忆工具（`memory_search/save/read/replace/forget`），桥接校验当前任务绑定的执行会话 ID。headless 回退时只复制当前所选 provider 与模型，使用 `apiKeyEnv` 时启用 DSH 本地凭据解析器，密钥值不写入 patch 或日志，不修改 DSH profile 默认模型 |
 | DSH 网页工具配置 | `dsh/agent-presets/desktop-agent/agent.cordis.yml` 的 `tool-web` 行 | `desktop-agent` 加载 `@deepseek-ai/dsh-tool-web` 并沿用其默认配置。工具通过 DSH 选择的提供方访问网络，不经过桥接 `safeFetch`；随附的 `http` 抓取提供方允许访问本机和内网地址 |
 | 预设 fail-closed | `ensureDesktopAgentSession()` | `desktop-agent` 不可用时拒绝创建全局会话，不回退到 DSH 默认 preset |
 | 压缩宿主依赖 | `plugins/qq-agent-presets/dsh-host-modules.mjs` | 只从当前 DSH 宿主/CLI 运行入口（含桌面版 `app.asar`）解析共享压缩与 LLM 模块并校验类身份；缺失、不支持或分裂时拒绝加载，不回退私有旧依赖、不修改 DSH 安装包 |
-| 发送强制授权 | 所有 `/api/send/*`、`/api/socialV2/send-*` | MCP 自动携带全局 agent 令牌与全局会话 ID；不要求当前 DSH 回合处于 `active`。所有桥接 API 发送均受会话授权、敏感内容检查和工具调用审计 |
-| 媒体与本地表情动态 ACL | `src/learning-assets.js`、`src/sticker-lib.js`、`src/native-qq.js` | 表情只能发 QQ 收藏库、当前来源可用的本地学习表情或已启用的收录商城包；本地素材只读 `state/learned-stickers/` 哈希命名文件，校验 `realpath` 与 SHA-256，并在发送排队结束后重验来源与启用开关。本机图片仅限制到当前已登录 QQ 账号的 `nt_data`，以 `realpath` 复核防止符号链接逃逸 |
+| 发送强制授权 | 所有 `/api/send/*`、`/api/socialV2/send-*` | MCP 自动携带全局 agent 令牌与全局会话 ID；不要求当前 DSH 回合处于 `active`。所有桥接 API 发送均受会话授权、已知内部密钥/PEM 私钥外发检查、Markdown/乱码检查和工具调用审计 |
+| 媒体与本地表情动态 ACL | `src/learning-assets.js`、`src/sticker-lib.js`、`src/native-qq.js` | 表情只能发 QQ 收藏库、当前来源可用的本地学习表情或已启用的收录商城包；本地素材只读 `state/learned-stickers/` 哈希命名文件，校验 `realpath` 与 SHA-256，并在发送排队结束后重验来源与启用开关。本机图片优先校验常驻读取器上报的当前登录账号 `mediaRoot` 与 `<selfUserId>\nt_qq\nt_data\...` 子路径（兼容自定义 QQ 数据目录），再以 `realpath` 复核防止访问无关本机文件 |
 | **进程控制守卫（L6 不变量）** | `src/mcp-qq.js` | `qq_status` 只读查询桌面 QQ 连接与原库健康状态；`src/mcp-qq.js` 严禁引入 `child_process` 或进程控制原语，由 `scripts/test-audit-setup-guards.mjs` 静态检查守护 |
 
-**记忆整理证据完整性（版本 3 / 版本 4 / 版本 5 / 版本 6）**：新版整理证据会移除 QQ 正文字段中完整值为 `[notice]` 的通用占位，仅同来源、同消息在主会话其他成功读取中已有正文时才可补全（记录 `bodySourceSeq`）；不回查当前 QQ 数据库、不把占位解释成撤回，真实正文或账号/时间冲突仍阻断整理。证据版本 4 对外部桌面/浏览器/OCR/控件树辅助工具结果做有界压缩（超 16,000 字节保留脱敏预览并标 `resultTruncated: true`）。证据版本 5 在不读取本机 spill 临时文件、不回查 QQ 库的前提下，对 `surfaceOp === 'append'` 且仅因 DSH 溢出页脚截断的 `qq_get_conversation_history` / `qq_get_unread_messages` 执行 fail-closed 结构解析，仅保留首尾完整可见消息与 `readThroughSeq`、丢弃残片与临时路径并标记 `partial: true` 与 `resultTruncated: true`；`/api/socialV2/conversation-history` 与 `/api/socialV2/unread` 同步施加 40,000 字节单页模型视图上限，仅确认实际返回页的未读条数。证据版本 6 仅在同来源、同 `messageId` 两次读取分别呈现纯卡片占位（`[card]`/`[卡片]`）与已解码卡片摘要（`[卡片：...]`）时合并升级并保留摘要（必要时记录 `bodySourceSeq`），普通文本冲突、不同卡片摘要冲突及身份/时间/媒体冲突仍严格阻断。非溢出的 `[truncated]`、记忆/休息/单条详情读取截断以及替换过的工具结果仍阻断整理；已有分段的旧任务保留原证据版本以保持幂等 `externalId`（详见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md#独立整理的读取失败与恢复)）。
+**记忆整理证据完整性（版本 3 / 版本 4 / 版本 5 / 版本 6）**：新版整理证据会移除 QQ 正文字段中完整值为 `[notice]` 的通用占位，仅同来源、同消息在主会话其他成功读取中已有正文时才可补全（记录 `bodySourceSeq`）；不回查当前 QQ 数据库、不把占位解释成撤回。证据版本 4 对外部桌面/浏览器/OCR/控件树辅助工具结果做有界压缩（超 16,000 字节保留脱敏预览并标 `resultTruncated: true`）。证据版本 5 在不读取本机 spill 临时文件、不回查 QQ 库的前提下，对 `surfaceOp === 'append'` 且仅因 DSH 溢出页脚截断的 `qq_get_conversation_history` / `qq_get_unread_messages` 执行结构恢复，保留首尾完整可见消息与 `readThroughSeq`、丢弃残片与临时路径并标记 `partial: true` 与 `resultTruncated: true`；`/api/socialV2/conversation-history` 与 `/api/socialV2/unread` 同步施加 40,000 字节单页模型视图上限，仅确认实际返回页的未读条数。证据版本 6 在同来源、同 `messageId` 两次读取分别呈现纯卡片占位（`[card]`/`[卡片]`）与已解码卡片摘要（`[卡片：...]`）时合并升级并保留摘要（必要时记录 `bodySourceSeq`）。`qq_get_forward_msg` 不纳入消息流 `readThroughSeq` 水位校验；对单条事件级异常（截断、替换、正文或卡片碰撞、未知消息列表缺少 `readThroughSeq`），整理证据提取改为记录非阻断 `warnings` 并安全降级继续，避免一次异常永久卡死后续所有每日记忆整理任务；仅 DSH 会话事件分页读取本身失败（`!range.complete`）保留可重试阻塞错误，已有分段的旧任务保留原证据版本以保持幂等 `externalId`（详见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md#独立整理的读取失败与恢复)）。
 
 **表情检索空间与商城包管理**：商城包管理走控制台 `/api/learning/market-packs` 接口；分享链接仅用于解析数字包 ID，桥接根据包 ID 和商城清单中的表情 ID 构造固定腾讯 CDN 地址。表情语义索引使用独立的 A_Memorix `qq-bridge-stickers` 空间（专用密钥保存在本机 `state/a-memorix/secrets/`，仅桥接可用），图片字节与聊天证据不写入表情索引。角色只能在看过图片后提交有界的修改建议，采纳与忽略均限控制台。
 
@@ -67,7 +68,7 @@
 
 - **进程内通信与只读原库**：桥接在当前登录用户权限下通过 Frida 将仓库内固定运行代码加载到 QQ 主进程，使用每次启动新建的本机命名管道和随机握手令牌通信。常驻读取器由 Windows 文件句柄确认 QQ 主进程打开了对应账号的数据库；首次导入的密钥经原库验证后由当前 Windows 用户 DPAPI 加密保存在 `state/ntqq-reader/keys/`。SQLCipher 通过只读 Win32 VFS 访问 QQ 主库、WAL 和共享内存索引，原生 64 位消息 ID 全程以字符串传递（详见 [NTQQ_ATTENTION.md](NTQQ_ATTENTION.md) 与 [NTQQ_HISTORY.md](NTQQ_HISTORY.md)）。
 - **主动戳一戳（`qq_send_poke`）**：校验全局 agent token 与当前全局会话绑定。群聊目标须通过本群成员查询，私聊显式目标须等于当前私聊对象；号码转为 Number 前拒绝超出安全整数范围的输入。成员查询与 UID 解析前后重验 QQ 账号、全局凭证与连接状态；原生 `sendNudge` 的失败、缺失回执和不支持均不得返回成功，断线或超时不自动重发。接收戳一戳提醒的开关不限制主动发送。
-- **好友申请、邀请加群与 Ark 卡片边界（`qq_list_friend_requests` / `qq_handle_friend_request`、`qq_list_group_invites` / `qq_handle_group_invite`、`src/qq-card.js`）**：入站好友申请的昵称与验证留言、以及入站群邀请的群名称、邀请人昵称、附言与风险提示均视为外部不可信输入，绝不进入唤醒提示词或活动摘要，仅经 `GET /api/socialV2/friend-requests` 与 `GET /api/socialV2/group-invites` 有界截断返回。`POST /api/socialV2/friend-request/handle` 与 `POST /api/socialV2/group-invite/handle` 强制校验全局 agent token 与当前 `desktop-agent` 会话绑定，仅允许匹配桥接已观测或实时从 QQ 拉取到的待处理通知（拒绝伪造 `flag` 或重复处理）；`approve` 须为布尔值，拒绝时禁止传 `remark`，同意群邀请时禁止传 `reason`；`remark`（最多 64 字符）与 `reason`（最多 100 字符）拒绝换行与控制字符并执行 `SENSITIVE_RE` 与已知令牌检查（命中返回 403）；执行前经 `captureSendGuard` 确认账号与会话未切换，失败不自动重试。群邀请处理仅限 `INVITED_BY_MEMBER`（`type=1`）入站邀请，不暴露群管理员审批接口。Ark 卡片解析器 `src/qq-card.js` 限制原始 JSON 不超过 32 KiB、剥离换行与控制字符、隐藏内部 `config.token` 与 `mqqapi://` 参数（将协议相对链接规整为 `https://`，去除纯统计/分享追踪查询参数后保留无凭据的完整 `http`/`https` 链接与安全群号摘要，避免链接在文本摘要中截断；`extractCardsFromSegments` 另提供结构化 `cards` 元数据与 `hasCover` 标记），且 `handleIncoming` 判醒/后台黑话学习仍关闭卡片正文展开以防止标题关键词误唤醒或污染词库。非群邀请卡片若携带外链封面图，仅抽取为独立媒体类型 `cardCover`（由 `qq-model-view.js` 与桥接的未读/历史/详情/转发/取图响应剥离原始 CDN `url`，仅向模型暴露消息句柄与会话有界 `imageRef`）；按需调用 `qq_get_message_images`、`qq_get_image_detail`（支持 `quality=original` 与归一化 `crop`）或 `qq_get_forward_msg`（转发批取强制校验后端已在 `imageReferences` 登记的转发 `cardCover` `imageRef`，拒绝调用方伪造 URL）时，一律通过 `safeFetchBuffer` 走完整 SSRF 防护与图片魔数/像素检查后交给模型；不参与接收预取、聊天学习与 `qq_collect_sticker` 收藏。
+- **好友申请、邀请加群与 Ark 卡片边界（`qq_list_friend_requests` / `qq_handle_friend_request`、`qq_list_group_invites` / `qq_handle_group_invite`、`src/qq-card.js`）**：入站好友申请的昵称与验证留言、以及入站群邀请的群名称、邀请人昵称、附言与风险提示均视为外部不可信输入，绝不进入唤醒提示词或活动摘要，仅经 `GET /api/socialV2/friend-requests` 与 `GET /api/socialV2/group-invites` 有界截断返回。`POST /api/socialV2/friend-request/handle` 与 `POST /api/socialV2/group-invite/handle` 强制校验全局 agent token 与当前 `desktop-agent` 会话绑定，仅允许匹配桥接已观测或实时从 QQ 拉取到的待处理通知（拒绝伪造 `flag` 或重复处理）；`approve` 须为布尔值，拒绝时禁止传 `remark`，同意群邀请时禁止传 `reason`；`remark`（最多 64 字符）与 `reason`（最多 100 字符）拒绝换行与控制字符并执行已知内部密钥/PEM 私钥外发检查（命中返回 403）；执行前经 `captureSendGuard` 确认账号与会话未切换，失败不自动重试。群邀请处理仅限 `INVITED_BY_MEMBER`（`type=1`）入站邀请，不暴露群管理员审批接口。Ark 卡片解析器 `src/qq-card.js` 限制原始 JSON 不超过 32 KiB、剥离换行与控制字符、隐藏内部 `config.token` 与 `mqqapi://` 参数（将协议相对链接规整为 `https://`，去除纯统计/分享追踪查询参数后保留无凭据的完整 `http`/`https` 链接与安全群号摘要，避免链接在文本摘要中截断；`extractCardsFromSegments` 另提供结构化 `cards` 元数据与 `hasCover` 标记），且 `handleIncoming` 判醒/后台黑话学习仍关闭卡片正文展开以防止标题关键词误唤醒或污染词库。非群邀请卡片若携带外链封面图，仅抽取为独立媒体类型 `cardCover`（由 `qq-model-view.js` 与桥接的未读/历史/详情/转发/取图响应剥离原始 CDN `url`，仅向模型暴露消息句柄与会话有界 `imageRef`）；按需调用 `qq_get_message_images`、`qq_get_image_detail`（支持 `quality=original` 与归一化 `crop`）或 `qq_get_forward_msg`（转发批取强制校验后端已在 `imageReferences` 登记的转发 `cardCover` `imageRef`，拒绝调用方伪造 URL）时，一律通过 `safeFetchBuffer` 校验协议/凭据、重定向、超时、体积与图片魔数/像素后交给模型；不参与接收预取、聊天学习与 `qq_collect_sticker` 收藏。
 - **接收预取与转换预览校验**：原生接收预取仅依据当前账号新来信事件中的来源、消息 ID 和 MD5 图片标识检查缓存（跳过历史补查），每条受 `maxCount` 约束，最多 2 项并发、100 项待完成；关闭预取、断线或换账号丢弃未启动任务，进行中的读取重验原账号、连接与读取器未变。转换预览的候选路径取自原生运行时核验过的消息图片元素：`thumbPath[0]` 限于当前账号 `Pic` 或 `Emoji/emoji-recv` 的年月 `Ori/Thumb` 目录；普通消息 `picSubType=0` 的 `sourcePath` 预览须位于当前账号 `Pic/YYYY-MM/Ori/<消息摘要>.<扩展名>`，`picSubType=1` 自定义表情须位于当前账号 `Emoji/emoji-recv/YYYY-MM/Ori/<消息摘要>.<扩展名>`，均核验真实路径与词法路径，且实际交付字节须是符合元素声明宽高的 JPEG。两种转换预览都执行大小、64MP 像素及有界完整解码检查；原图继续强制校验文件头与 MD5。
 - **合并转发与转发内媒体（`qq_get_forward_msg`）**：原生句柄包含根消息 ID；QQ 进程内先查验来源中的根消息确为合并转发，再调用 `getMultiMsg`。嵌套节点和转发内媒体只接受当前账号与连接实际返回、并在有界索引中登记过的节点（不保存完整原生元素，不持久化正文或下载鉴权信息，切换账号或断线即失效）。转发图片使用 `downloadRichMedia`，定位固定为已核验的最外层来源、根消息 ID 加内部图片元素 ID；下载完成事件须匹配根消息和元素 ID，仍由读取器验证实际缓存，不使用请求体中的 URL 作为下载回退，也不允许调用方指定本地路径；转发 `preview`（非 `original`）也可复用受控的账号缓存 `verifiedPreviewPath` / `verifiedSourcePreview` 转换预览回退并完整解码校验。工具可见的下载错误只保留数字错误码，不回传本机路径或带签名 URL。
 - **单图原图与裁剪（`qq_get_image_detail`）**：通过 `POST /api/socialV2/image-detail` 校验全局会话令牌、会话绑定及目标来源，只接受桥接为已读取 QQ 媒体登记的随机 `imageRef`（绑定登录账号、来源、消息/转发节点与图片位置，最多 2000 项、空闲 24 小时过期、断线即清空；不能用裸 MD5、路径、URL 或跨来源引用探测本机文件，额外参数不能替换引用内身份，读取完成前再次核对账号和引用）。原图解码限制为 32 MiB、6400 万像素、单边 32768 像素；FFmpeg 使用固定参数、单线程、有界分配和总超时，私有临时目录在成功或失败后清理。先按 EXIF 正向处理显式 `0..1` 裁剪区域，保持尺寸重编码到最多 3 MiB；无法满足时报错建议缩小裁剪区域，不隐式降采样。模型可见元数据不包含本机路径。
@@ -78,10 +79,10 @@
 
 | 机制 | 位置 | 行为 |
 | --- | --- | --- |
-| 敏感信息拦截 | 发送 API 中的 `SENSITIVE_RE` 检查 | 消息含本机路径、UNC 或凭据赋值形态时整条拦截，不发送；控制台测试发送也执行检查 |
-| 会话令牌防外发 | `redactKnownTokensOnly()` + `sendQQMessage()` | 所有已知 agent token 在发送前脱敏；文本里若仍出现已知令牌则**直接抛错不发** |
+| 精确凭据与私钥防外发 | `src/sensitive.js`（`containsKnownSecret` / `redactKnownSecrets`） | 不再使用宽松路径或“token/password/密码”关键词启发式正则，避免误伤日常聊天与管理员测试发送；仅拦截并脱敏桥接已知运行密钥（`consoleToken`、`dsh.authToken`、`memory.apiKey`、`webSearch.apiKey`、`decision` 密钥、A_Memorix 空间密钥）与 PEM 私钥头（`-----BEGIN ... PRIVATE KEY-----`），命中时直接拦截/抛错 |
+| 乱码与 Markdown 语法校验 | `validateQQOutboundText()` | `/api/socialV2/send-message` 与 `/api/socialV2/send-burst` 保留替换字符 `\uFFFD` 与明显 Markdown 排版语法（`[文字](链接)`、`**粗体**`、代码块）校验，命中返回 `400` 明确提示打回模型修正重发 |
 | 结构化消息段发送 | `sendQQMessage()` | 出站文本一律包成结构化 `{type:'text'}` 段构造原生消息，不进行 CQ 码字符串拼接或转义插值 |
-| @ 限制 | `sendQQMessage()` | `atUserId` 只接受正整数，禁止 `@all` |
+| @ 与 `@全体成员` 校验 | `buildAtSegment()` + `NativeQQ` + `runtime.cjs` | `atUserId` 在群聊支持正整数 QQ 号或 `'all'`（发送原生 `@全体成员`，最终能否发送由 QQ 群权限决定）；私聊仅支持正整数目标，显式拒绝 `'all'`（返回 `400`） |
 | 分条与收藏配额 | `socialV2.send` / `sticker.collect` | 限制一次调用的气泡数；条间按 `delayPerCharMs` 延迟（最多 1000 ms）。消息发送不设每分钟/每小时/单条字数配额；收藏 QQ 表情另有频率限制 |
 
 ### 4. 控制台（本机最高权限入口）
@@ -93,14 +94,15 @@
 | 定长比较 | `crypto.timingSafeEqual` | 比较前先比长度，避免 `!==` 短路带来的时延侧信道 |
 | Host 校验 | 请求最前面 | Host 必须是 `127.0.0.1:<port>` / `localhost:<port>` / `[::1]:<port>`，否则 403（DNS rebinding 硬化） |
 | CSRF | 非 GET 请求 | 必须 `content-type: application/json`；若带 `Origin`，其 host 必须等于本机 |
-| agent 令牌隔离 | 请求前缀白名单 | 带 `x-agent-token` 的请求默认拒绝，仅放行 `/api/status`、`/api/desktop-agent/owner-identity`、`/api/desktop-agent/rest`、`/api/desktop-agent/memory/*`、`/api/socialV2/*`（显式排除 `/api/socialV2/config`、`/api/socialV2/reset`、`/api/socialV2/states` 及 `GET /api/socialV2/feedback`、`GET /api/socialV2/tool-log`）、`/api/send/*`、`/api/images/*`；其它管理端点（含 `/api/learning/*`、`/api/slang*`、`/api/stickers*`、`/api/memory/*`、`/api/console/*`）一律 403。`idle`、`active`、`resting`、`recovering`、`sleeping` 和 `stopped` 生命周期状态不控制白名单工具是否可调用；每个端点仍执行自身的参数校验、会话绑定、内容检查和工具审计 |
+| agent 令牌隔离 | 请求前缀白名单 | 带 `x-agent-token` 的请求默认拒绝，仅放行 `/api/status`、`/api/desktop-agent/owner-identity`、`/api/desktop-agent/rest`、`/api/desktop-agent/memory/*`、`/api/socialV2/*`（显式排除 `/api/socialV2/config`、`/api/socialV2/reset`、`/api/socialV2/states` 及 `GET /api/socialV2/feedback`、`GET /api/socialV2/tool-log`）、`/api/send/*`、`/api/images/*`；其它管理端点（含 `/api/decision/*`、`/api/learning/*`、`/api/slang*`、`/api/stickers*`、`/api/memory/*`、`/api/console/*`）一律 403。`idle`、`active`、`resting`、`recovering`、`sleeping` 和 `stopped` 生命周期状态不控制白名单工具是否可调用；每个端点仍执行自身的参数校验、会话绑定、内容检查和工具审计 |
 | 空令牌拒绝 | `x-agent-token === ''` | 一律 403，避免“空 = 管理端”的绕过 |
 | 写操作不挂 GET | 全路由审查 | 会触发副作用的接口（如表情强制同步、MCP 探测/重连）一律 POST；GET 只读 |
 | WebUI 会话与停止管理 | `/api/console/desktop-agent`、`/stop` | 仅控制台令牌可查看状态、启动、提交任务或持久停止；停止时先持久化 `stopped` 并清除休息/恢复定时器，再尝试取消当前和排队的 DSH 工作 |
 | WebUI 关系对象设置 | `/api/whitelist` | 仅控制台令牌可设置或清除 `ownerQQ`；首次保存后由本地配置优先，忽略 DSH 同名设置。测试发送名单独立保存，只限制控制台测试发送 |
 | QQ 持久睡眠与每日闹钟 | `handleIncoming()`、`/api/console/desktop-agent/sleep-schedule` | QQ 睡眠命令仅限已配置 `ownerQQ` 的私聊纯文本 `/睡觉` 和 `/起床`；每日睡眠闹钟默认关闭、仅认证控制台可读写，睡觉与起床定时动作均跳过 `stopped`，关闭定时不唤醒 `sleeping`，配置代次和生命周期复核阻止旧回调覆盖新设置 |
 | MCP 连接诊断与重连 | `/api/console/mcp` | 仅认证控制台可用；GET 只订阅状态，POST 仅限操作 `qq` / `qq-memory`，不能传命令、环境变量或其他服务名。同名操作互斥且有总超时，超时视为未确认、不自动重发，只返回白名单状态字段和有界脱敏诊断 |
-| 长期记忆设置与管理 | `/api/memory/*` | 受控制台令牌保护；Provider 密钥只写入 `state/a-memorix/secrets/`，TOML 中仅保存密钥文件路径，状态接口只返回密钥是否已设置、不回显密钥。`POST /api/memory/records/list` 仅供控制台使用 SQLite `mode=ro` + `query_only` 和参数化查询只读分页浏览当前 namespace 的 `paragraphs` 表，校验 storage key 路径与必需列，不写数据库 |
+| 长期记忆设置与管理 | `/api/memory/*` | 受控制台令牌保护；Gateway 与 Provider URL 支持本机或局域网 HTTP/HTTPS（拒绝非 `http`/`https` 协议及 URL 内嵌凭据）；Provider 密钥只写入 `state/a-memorix/secrets/`，TOML 中仅保存密钥文件路径，状态接口只返回密钥是否已设置、不回显密钥。`POST /api/memory/records/list` 仅供控制台使用 SQLite `mode=ro` + `query_only` 和参数化查询只读分页浏览当前 namespace 的 `paragraphs` 表，校验 storage key 路径与必需列，不写数据库 |
+| 决策模型配置与旁路监控 | `/api/decision/*`、`src/decision-client.js` | 仅限认证控制台访问（`x-agent-token` 白名单默认拒绝且路由入口显式校验拦截 `x-agent-token` / `x-agent-call` 返回 `403`，含 `/api/decision/traces` 与 `/api/decision/traces/clear`）；密钥只写入 `state/decision-secrets.json`（`mode: 0o600`），状态接口绝不回显密钥；端点为硬编码官方 OpenCode HTTPS 或控制台管理员显式配置的 HTTP/HTTPS 地址（兼容本机 TUN Fake-IP 与内网网关），强制校验证书、禁止 URL 凭据/查询/片段、禁止 `3xx` 重定向并限制超时与响应体积；统一 400/429 熔断器与配额暂停全路径 fail-open |
 | 记忆工具与开场摘要 | `/api/desktop-agent/memory/*`、`submitDesktopAgentPrompt()` | 校验全局 agent token，固定访问 `config.json` 中的 A_Memorix namespace；参数正文与检索词不写入工具参数日志。`memory_replace` 逐条预读目标并核对同来源，确认新 ID 后才经 Gateway 删除旧记录。开场摘要只在新/重建会话首次提示查询 `assistant` 来源，QQ 来源不自动注入 |
 | 请求体限制 | `readBody()` | 声明长度或实际累计超过 1 MB → 413；30 秒读取超时 |
 | 安全响应头 | 全部响应 | `X-Frame-Options: DENY`、CSP、`nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store` |
@@ -125,14 +127,14 @@
 
 ### 7. 网络（`src/safe-fetch.js`）
 
-`src/safe-fetch.js`（暴露给桥接侧只读联网与受限媒体下载）：
+`src/safe-fetch.js`（暴露给桥接侧媒体下载、卡片封面拉取与内置 `webSearch`）：
 
-- 只允许 `http` / `https`；拒绝 URL 内嵌凭据；拒绝 `file:` / `gopher:` 等 scheme
-- 解析出的**每一个** DNS 结果都要过私有地址判定（含 IPv4-mapped IPv6、NAT64、6to4、ULA、link-local、zone-id、十进制/八进制/十六进制 IPv4）
-- **连接到已校验的 IP**，同时保留原 `Host` 与 TLS SNI ⇒ 关闭 DNS rebinding 的检查-连接间隙
-- 每一跳重定向都重新校验，最多 5 跳，重定向响应体立即销毁
-- 响应体大小与图片像素上限；图片按 magic number 校验
-- 不读取任何代理环境变量（不存在 `HTTP_PROXY` 绕过）
+- 只允许 `http` / `https`；拒绝 URL 内嵌凭据；拒绝 `file:` / `gopher:` / `javascript:` 等 scheme
+- 兼容 TUN Fake-IP（`198.18.0.0/15`）、局域网网关与本机回环地址，不再按私网 IP 段误拦截正常请求
+- 解析后优先尝试 IPv4 并按解析到的已检验地址顺次切换连接，同时保留原 `Host` 与 TLS SNI
+- 每一跳重定向都重新校验协议与凭据，最多 5 跳，重定向响应体立即销毁
+- 总超时/单跳连接超时、响应体大小、Unicode 字符上限与图片像素/魔数校验
+- 不读取任何代理环境变量（避免隐式 `HTTP_PROXY` 劫持）
 
 ---
 
@@ -140,13 +142,13 @@
 
 | # | 风险 | 现状与缓解 | 为什么不修 |
 | --- | --- | --- | --- |
-| R1 | **敏感信息审计是启发式的** | 能抓“带赋值关系的凭据”和本机路径；抓不到任意形态的秘密 | 通用秘密检测无法在没有密钥的情况下做对；硬边界在白名单与工具面，审计是兜底 |
+| R1 | **已知秘密校验依赖运行期登记与 PEM 头** | `containsKnownSecret` / `redactKnownSecrets` 精确匹配桥接已知内部密钥与 PEM 私钥头，不再使用宽松正则匹配路径或英文单词 | 启发式正则在 QQ 正常聊天中误报率过高（如 `token limit`、`C:\...`）；硬边界在桥接路由白名单、后台任务隔离与提示词边界 |
 | R2 | **本地配置与 `state/` 里的令牌是明文** | Windows 使用实际父目录权限，不再自动收紧 ACL；支持 POSIX 文件模式的平台继续对相应新文件使用 `0600` | 自动 ACL 策略已按用户要求移除；凭据库/DPAPI 尚未覆盖通用配置，如未来提出该需求应单独评估恢复流程 |
 | R3 | **远程停止不是原子的** | 清空待处理队列后请求取消当前回合，已执行的工具副作用无法回滚 | DSH 协议没有事务语义 |
 | R4 | **内存待投递提醒队列在关闭后由提醒库恢复** | 未发出 DSH 的内存提醒队列与已读 `seq → messageId` 映射在进程退出后清空；各账号待阅读提醒的位置、投递进度与确认状态持久保存在 `state/ntqq-reminders-<account>.sqlite`，重连及启动时按原生水位恢复 | 聊天正文、媒体与好友历史始终按需直读桌面 QQ 原库，不额外落盘复制正文 |
-| R5 | **预设提示词警告是非阻断的** | 固定前缀模块允许管理员自由编辑或关闭，缺少关键变量时仅提醒 | 能改 preset 的人本来就是本机管理员，真正的硬边界在工具守卫（`qq-tool-restrict.mjs`）与桥接路由白名单 |
+| R5 | **预设提示词警告是非阻断的** | 固定前缀模块允许管理员自由编辑或关闭，缺少关键变量时仅提醒；主 `desktop-agent` 已完全开放 DSH 与本机工具 | 能改 preset 的人本来就是本机管理员，真正的硬边界在 `mcp__qq__*` 会话绑定（`qq-tool-restrict.mjs`）、桥接路由白名单与后台任务工具守卫 |
 | R6 | **`self-test.js` 只证明链路通** | 不做安全断言 | 它是连通性探针，不是回归套件（离线回归由 `node scripts/test-audit.mjs` 运行） |
-| R7 | **单人维护、无外部安全审计** | 有 50 个脚本的离线回归套件 + 本文档 + 隐私扫描 | 目前没有已安排的外部/对抗式复审日期 |
+| R7 | **单人维护、无外部安全审计** | 有 53 个脚本的离线回归套件 + 本文档 + 隐私扫描 | 目前没有已安排的外部/对抗式复审日期 |
 | R8 | **现有文件可能保留旧版或手动设置的 ACL**（见 §2.6） | 自动收紧已移除，但更新不重置磁盘权限；写入失败仍按正常文件系统错误报告 | 自动恢复继承会改变用户既有授权，因此不随代码更新执行 |
 
 ---
@@ -154,7 +156,7 @@
 ## 四、发布前必须跑的检查（回归清单）
 
 ```bash
-node scripts/test-audit.mjs                 # 纯 mock/fixture 离线回归（50 个脚本），必须全绿
+node scripts/test-audit.mjs                 # 纯 mock/fixture 离线回归（53 个脚本），必须全绿
 node --check src/bridge.js                  # 语法门禁（大文件改动后必跑）
 node scripts/build-agent-preset-patches.mjs --check # preset 权威源与 bundle patch 一致性检查
 node scripts/privacy-scan.mjs --tracked-only # 发布前隐私与敏感信息扫描
@@ -171,13 +173,14 @@ npm run scan:tool-names                     # 对比可扫描的 DSH 模块目�
 - [x] MCP manager 管理接口仅允许控制台显式操作 `qq` / `qq-memory`，刷新不探测/重启；错误、超时、换端点和未纳管不自动重试动作（`test-dsh-mcp-management.mjs` / `test-dsh-mcp-routes.mjs`）
 - [x] 控制台伪造 `Host` 被拒；错令牌（含错长度、大小写、尾空格）被拒
 - [x] 全局 `desktop-agent` 令牌可读写任意格式有效的 QQ key
-- [x] 出站文本命中敏感信息时整条拦截；含已知会话令牌时直接抛错
-- [x] SSRF：scheme、URL 凭据、私有 IP、重定向、超时、大小限制（11 项）
+- [x] 出站文本含已知内部密钥或 PEM 私钥头时整条拦截；含 `\uFFFD` 乱码或 Markdown 语法时返回 `400` 打回；群聊支持 `@all`、私聊拒绝
+- [x] 安全抓取（`src/safe-fetch.js`）：协议白名单（`http`/`https`）、URL 凭据拦截、重定向、超时、响应体积与图片魔数校验（兼容 Fake-IP / 局域网与回环）
 - [x] 桥接 `200 + {ok:false}` 会被 MCP 当作失败上报（不产生静默假成功）
 - [x] bridge API 发送校验全局会话令牌、会话绑定、内容检查和审计，不受 `agent_rest` 生命周期限制
 - [x] WebUI 全量记忆浏览 HTTP 路由：控制台令牌可到达只读适配器，desktop-agent token 默认 403（`test-audit-bridge.mjs`）
 - [x] Python SQLite 记忆读取器：临时 fixture 覆盖分页、来源/时间/关键词筛选、LIKE 转义、storage key 越界拒绝，且读取前后数据库摘要不变（`test-a-memorix-readonly.mjs`）
 - [x] 启动和配置保存不调用 ACL 修改或管理员提权；不再提供目录权限告警、重试接口及 ACL 命令入口，`start.bat` 通过纯 ASCII + CRLF 与启动接线检查（`test-audit-setup-guards.mjs`）
+- [x] 决策模型 `/api/decision/*`（含 `/api/decision/traces` 与 `/api/decision/traces/clear`）拒绝 agent 调用与空令牌；强制 HTTP/HTTPS 端点语法与证书校验、禁止 URL 凭据/查询/片段、禁止重定向（兼容 TUN Fake-IP 与内网网关）、严格 `choice` 白名单校验、不回显凭据、匿名旁路统计不含聊天正文、`state/decision-group-wake-dryrun.jsonl` 仅在 `groupWake.dryRun: true` 写入脱敏文本与图片元数据（绝不含原始图片 Base64），`roleProfile` 提炼发送真实客户端头（`test-decision.mjs`）
 
 ---
 

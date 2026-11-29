@@ -906,8 +906,14 @@ module.exports = function startChannel(receiver, endpoint) {
         const d = seg.data;
         if (seg.type === 'text' || seg.type === 'at') {
           const at = seg.type === 'at';
-          elements.push({ elementType: 1, elementId: '', textElement: { content: at ? '@' + d.qq : d.text, atType: at ? 2 : 0,
-            atUid: at ? String(d.qq) : '', atNtUid: at ? d.uid : '', atTinyId: '' } });
+          const isAll = at && String(d.qq ?? '').toLowerCase() === 'all';
+          elements.push({ elementType: 1, elementId: '', textElement: {
+            content: at ? (isAll ? '@全体成员' : '@' + d.qq) : d.text,
+            atType: at ? (isAll ? 1 : 2) : 0,
+            atUid: at ? (isAll ? 'all' : String(d.qq)) : '',
+            atNtUid: at ? (isAll ? 'all' : d.uid) : '',
+            atTinyId: ''
+          } });
         } else if (seg.type === 'reply') {
           const row = await original(peer, d.id);
           elements.push({ elementType: 7, elementId: '', replyElement: { replayMsgSeq: String(row.msgSeq),

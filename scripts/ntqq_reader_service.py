@@ -207,7 +207,7 @@ def main():
         raise ValueError("本机没有当前账号的已验证数据库密钥")
     with closing(open_live(source, secret)) as db:
         db.execute("COMMIT")
-        print(json.dumps({"ready": True}), flush=True)
+        print(json.dumps({"ready": True, "mediaRoot": str((base / "nt_data").resolve())}), flush=True)
         for line in sys.stdin:
             request = json.loads(line)
             try:

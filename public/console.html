@@ -51,6 +51,7 @@
       <a href="#sessions" data-view="sessions">会话与记录</a>
       <a href="#persona" data-view="persona">人格与提示词</a>
       <a href="#model" data-view="model">模型设置</a>
+      <a href="#decision" data-view="decision">决策模型</a>
     </nav>
     <nav class="section-tabs" data-group="social-v2" aria-label="QQ 消息" hidden>
       <a href="#social-v2" data-view="social-v2">消息来源</a>
@@ -351,6 +352,7 @@
         <h3 id="curatorTitle">旧记忆回顾</h3>
         <p class="meta" id="curatorStatus" role="status">正在读取回顾进度…</p>
         <div class="row"><button type="button" id="curatorPause" class="small" disabled>暂停回顾</button>
+          <button type="button" id="curatorPrune" class="small" disabled>清理已合并/取代旧原文</button>
           <a href="#usage">查看令牌与花费</a><span id="curatorActionStatus" class="meta" role="status"></span></div>
         <details class="settings-group"><summary>最近回顾与撤销</summary><div class="settings-content" id="curatorRecent"></div></details>
       </section>
@@ -673,6 +675,183 @@
       </div>
       <div class="meta" id="dshEffortNote"></div>
       <div class="meta" id="dshEffortSideEffect"></div>
+    </section>
+<section id="section-decision" data-page="decision" hidden class="card span-all">
+      <div class="memory-heading">
+        <div>
+          <h2>决策模型预筛与觉醒画像</h2>
+          <p id="decisionStatusText" class="meta" role="status">正在读取决策模型状态…</p>
+        </div>
+        <button id="decisionRefresh" type="button" class="small">刷新状态</button>
+      </div>
+      <div class="layer-note">
+        <strong>旁路优先・全故障放行（Fail-open）</strong>
+        <p>P1 强召唤（私聊/@/明确回复/角色名/关键词/戳一戳/申请与邀请）永远直醒，不经此处过滤；传给主会话的提醒依然不含正文。建议先保留各模块 <code>dryRun（旁路只观察）</code> 运行一段时间核对混淆矩阵与省流收益后再逐项放开。</p>
+      </div>
+
+      <details class="settings-group" open>
+        <summary>主连接、OpenCode 供应商预设与 400/429 统一熔断</summary>
+        <div class="settings-content">
+          <div class="knowledge-form">
+            <label class="memory-toggle"><input id="decisionEnabled" type="checkbox"> 启用决策模型网关</label>
+            <label for="decisionProvider">供应商预设<select id="decisionProvider">
+              <option value="opencode-go">OpenCode Go（默认・包月免会话头）</option>
+              <option value="opencode-console">OpenCode Console（按量扩展）</option>
+              <option value="custom">自定义 HTTPS 端点</option>
+            </select></label>
+            <div id="decisionEndpointWrap" hidden>
+              <label for="decisionEndpoint">自定义决策 Endpoint（必须 HTTPS）<input id="decisionEndpoint" type="url" maxlength="2048" placeholder="https://opencode.ai/inference/go/systemone/v1/systemone"></label>
+            </div>
+            <label for="decisionApiKey">OpenCode / 决策 API Key（留空不变）<input id="decisionApiKey" type="password" maxlength="4096" autocomplete="new-password" placeholder="留空保留已保存或环境变量密钥"></label>
+            <label class="memory-toggle"><input id="decisionClearApiKey" type="checkbox"> 清除已保存的决策 API Key</label>
+            <label for="decisionApiKeyEnv">回退环境变量 / DSH Ref 名<input id="decisionApiKeyEnv" type="text" maxlength="128" placeholder="OPENCODE_API_KEY（自动兼容 DSH 的 OPENCODE_GO_API_KEY）"></label>
+            <label for="decisionTimeoutMs">单次决策超时（ms）<input id="decisionTimeoutMs" type="number" min="1000" max="30000" step="500"></label>
+            <label for="decisionBreakerThreshold">400 风控 / 429 限流统一熔断阈值（连续次数）<input id="decisionBreakerThreshold" type="number" min="1" max="20" step="1"></label>
+            <label for="decisionBreakerCooldownMin">统一熔断切换兜底时长（分钟，默认 60）<input id="decisionBreakerCooldownMin" type="number" min="1" max="1440" step="1"></label>
+            <label for="decisionQuotaPauseMin">配额触顶 / 双 429 短停保护时长（分钟，默认 5）<input id="decisionQuotaPauseMin" type="number" min="1" max="60" step="1"></label>
+            <label class="memory-toggle"><input id="decisionUsageGuardEnabled" type="checkbox"> 启用 OpenCode Go 额度软熔断</label>
+            <label for="decisionUsageGuardPercent">Go 额度上限保护阈值（%）<input id="decisionUsageGuardPercent" type="number" min="1" max="100" step="1"></label>
+          </div>
+          <p id="decisionApiKeyStatus" class="meta" role="status"></p>
+          <div class="row">
+            <button id="decisionTestBtn" type="button" class="small">测试连通与消费探测</button>
+            <span id="decisionTestMsg" class="meta" role="status"></span>
+          </div>
+        </div>
+      </details>
+
+      <details class="settings-group" open>
+        <summary>角色唤醒画像自动提炼（无工具 HTTP 直连，不占主模型）</summary>
+        <div class="settings-content">
+          <p class="meta">仅在当前生效角色名或 <code>roles/*.md</code> <code>SHA-256</code> 哈希变更时执行一次 4 栏唤醒判据提炼（目标 350–550 汉字、硬上限 <code>800</code> 留足冗余），剥离身体解剖/露骨词与气泡格式，彻底避免触发决策风控并保持单处维护。</p>
+          <div class="knowledge-form">
+            <label for="decisionRoleProvider">提炼通道供应商<select id="decisionRoleProvider">
+              <option value="opencode-go">OpenCode Go（默认・真实头直连）</option>
+              <option value="opencode-console">OpenCode Console（按量直连）</option>
+              <option value="memory_llm">复用长期记忆 LLM（A_Memorix providers.llm）</option>
+              <option value="custom">独立自定义 OpenAI 兼容端点</option>
+              <option value="off">关闭（仅向决策模型传当前角色名）</option>
+            </select></label>
+            <label for="decisionRoleModelSelect">提炼模型<select id="decisionRoleModelSelect"></select></label>
+            <div id="decisionRoleModelCustomWrap" hidden>
+              <label for="decisionRoleModelCustom">自定义提炼模型 ID<input id="decisionRoleModelCustom" type="text" maxlength="160" placeholder="例如 gemini-4-argon"></label>
+            </div>
+            <label class="memory-toggle"><input id="decisionRoleFallbackMemory" type="checkbox"> 提炼失败时回退到长期记忆 LLM 重试一次</label>
+            <label for="decisionRoleMaxChars">提炼字符硬上限（建议 800）<input id="decisionRoleMaxChars" type="number" min="300" max="1500" step="50"></label>
+            <label for="decisionRoleTimeoutMs">提炼请求超时（ms）<input id="decisionRoleTimeoutMs" type="number" min="3000" max="60000" step="1000"></label>
+          </div>
+          <div id="decisionRoleCustomFields" class="knowledge-form" hidden>
+            <label for="decisionRoleEndpoint">自定义提炼 Endpoint<input id="decisionRoleEndpoint" type="url" maxlength="2048" placeholder="https://example.com/v1"></label>
+            <label for="decisionRoleApiKey">自定义提炼 API Key（留空不变）<input id="decisionRoleApiKey" type="password" maxlength="4096" autocomplete="new-password"></label>
+            <label class="memory-toggle"><input id="decisionRoleClearApiKey" type="checkbox"> 清除自定义提炼 API Key</label>
+            <label for="decisionRoleApiKeyEnv">自定义提炼 Key 环境变量名<input id="decisionRoleApiKeyEnv" type="text" maxlength="128"></label>
+          </div>
+          <div class="row">
+            <button id="decisionRoleRefreshBtn" type="button" class="small">立即按当前卡重新提炼</button>
+            <span id="decisionRoleRefreshMsg" class="meta" role="status"></span>
+          </div>
+          <p id="decisionRolePreviewMeta" class="meta"></p>
+          <pre id="decisionRolePreviewText">（尚未生成缓存画像）</pre>
+        </div>
+      </details>
+
+      <details class="settings-group" open>
+        <summary>模块 A：被动群聊“读空气”与唤醒闸门（groupWake）</summary>
+        <div class="settings-content">
+          <p class="meta">统一对 P2/P3 被动群聊提醒进行多模态预筛（不区分冷/热两套配置，仅将“角色上次发言于 X 前”或“角色近期未发言”客观写入上下文）；<code>gemini-decision-1</code> 支持附带近期图片/表情及已学黑话释义。</p>
+          <div class="knowledge-form">
+            <label class="memory-toggle"><input id="decisionWakeEnabled" type="checkbox"> 启用模块 A（群聊读空气）</label>
+            <label class="memory-toggle"><input id="decisionWakeDryRun" type="checkbox"> dryRun（旁路只记录，不实际拦截/延后）</label>
+            <label for="decisionWakeModelSelect">主决策模型<select id="decisionWakeModelSelect"></select></label>
+            <div id="decisionWakeModelCustomWrap" hidden>
+              <label for="decisionWakeModelCustom">自定义主模型 ID<input id="decisionWakeModelCustom" type="text" maxlength="160"></label>
+            </div>
+            <label for="decisionWakeFallbackSelect">400/429 统一兜底模型<select id="decisionWakeFallbackSelect"></select></label>
+            <div id="decisionWakeFallbackCustomWrap" hidden>
+              <label for="decisionWakeFallbackCustom">自定义兜底模型 ID<input id="decisionWakeFallbackCustom" type="text" maxlength="160"></label>
+            </div>
+            <label for="decisionWakeIgnoreConfidence">高置信忽略门槛（推荐 0.78）<input id="decisionWakeIgnoreConfidence" type="number" min="0.50" max="0.99" step="0.01"></label>
+            <label for="decisionWakeContextMessages">送审最近消息条数<input id="decisionWakeContextMessages" type="number" min="3" max="30" step="1"></label>
+            <label class="memory-toggle"><input id="decisionWakeIncludeImages" type="checkbox"> 允许带入近期表情/图片供多模态读空气</label>
+            <label for="decisionWakeMaxImages">每次最多带图/表情数<input id="decisionWakeMaxImages" type="number" min="0" max="4" step="1"></label>
+            <label class="memory-toggle"><input id="decisionWakeIgnoreIdleLoneSticker" type="checkbox"> 角色近期未发言时，单条无配文表情直接零费用忽略</label>
+          </div>
+        </div>
+      </details>
+
+      <details class="settings-group">
+        <summary>模块 B：旧记忆回顾前置粗筛（memoryCurator）</summary>
+        <div class="settings-content">
+          <p class="meta">默认推荐理由：<code>jev-1.14</code> 在真实旧记忆 20 组测评中一致率最高（<code>19/20</code>）、延迟最低且对成人向词条全程 HTTP <code>200</code>；仅预筛 <code>qq/</code> 源，自身经历 <code>assistant/</code> 候选直接交原大模型。</p>
+          <div class="knowledge-form">
+            <label class="memory-toggle"><input id="decisionCuratorEnabled" type="checkbox"> 启用模块 B（旧记忆粗筛）</label>
+            <label class="memory-toggle"><input id="decisionCuratorDryRun" type="checkbox"> dryRun（旁路分档校准 keepConfidence，不跳过回顾模型）</label>
+            <label for="decisionCuratorModelSelect">主决策模型<select id="decisionCuratorModelSelect"></select></label>
+            <div id="decisionCuratorModelCustomWrap" hidden>
+              <label for="decisionCuratorModelCustom">自定义主模型 ID<input id="decisionCuratorModelCustom" type="text" maxlength="160"></label>
+            </div>
+            <label for="decisionCuratorFallbackSelect">兜底模型（可选）<select id="decisionCuratorFallbackSelect"></select></label>
+            <div id="decisionCuratorFallbackCustomWrap" hidden>
+              <label for="decisionCuratorFallbackCustom">自定义兜底模型 ID<input id="decisionCuratorFallbackCustom" type="text" maxlength="160"></label>
+            </div>
+            <label class="memory-toggle"><input id="decisionCuratorSkipAssistant" type="checkbox"> 跳过自身经历（assistant/）候选直接交原大模型</label>
+            <label for="decisionCuratorKeepConfidence">高置信 keep 剪枝门槛<input id="decisionCuratorKeepConfidence" type="number" min="0.50" max="0.99" step="0.01"></label>
+          </div>
+        </div>
+      </details>
+
+      <details class="settings-group">
+        <summary>模块 C：后台表情包图片预筛（stickerFilter）</summary>
+        <div class="settings-content">
+          <p class="meta">默认推荐理由：<code>gpt-6-luna-decision</code> 在真实 QQ 表情包 vs 群聊截图实测中以 <code>0.990–1.000</code> 高置信 <code>100%</code> 拒识非表情，并采用低分辨率缩略压低大图 token。</p>
+          <div class="knowledge-form">
+            <label class="memory-toggle"><input id="decisionStickerEnabled" type="checkbox"> 启用模块 C（表情图预筛）</label>
+            <label class="memory-toggle"><input id="decisionStickerDryRun" type="checkbox"> dryRun（旁路只记录，不拦截入批）</label>
+            <label for="decisionStickerModelSelect">主决策模型<select id="decisionStickerModelSelect"></select></label>
+            <div id="decisionStickerModelCustomWrap" hidden>
+              <label for="decisionStickerModelCustom">自定义主模型 ID<input id="decisionStickerModelCustom" type="text" maxlength="160"></label>
+            </div>
+            <label for="decisionStickerFallbackSelect">兜底模型<select id="decisionStickerFallbackSelect"></select></label>
+            <div id="decisionStickerFallbackCustomWrap" hidden>
+              <label for="decisionStickerFallbackCustom">自定义兜底模型 ID<input id="decisionStickerFallbackCustom" type="text" maxlength="160"></label>
+            </div>
+            <label for="decisionStickerRejectConfidence">非表情拒识门槛<input id="decisionStickerRejectConfidence" type="number" min="0.50" max="0.99" step="0.01"></label>
+            <label for="decisionStickerMaxProb">最大允许表情概率阈值<input id="decisionStickerMaxProb" type="number" min="0.01" max="0.50" step="0.01"></label>
+            <label for="decisionStickerMaxDim">预筛缩放最大长边（px）<input id="decisionStickerMaxDim" type="number" min="256" max="1280" step="64"></label>
+          </div>
+        </div>
+      </details>
+
+      <div class="row" style="margin-top:14px">
+        <button id="decisionSaveBtn" type="button" class="primary">保存决策模型配置</button>
+        <span id="decisionSaveMsg" class="meta" role="status"></span>
+      </div>
+
+      <h3>熔断器监控与 Go 额度保护</h3>
+      <div id="decisionRuntimeStatus" class="tool-log-table">正在读取…</div>
+      <div class="row">
+        <button id="decisionResetBreakersBtn" type="button" class="small">立即重置全部熔断并切回主模型</button>
+        <span id="decisionResetBreakersMsg" class="meta" role="status"></span>
+      </div>
+
+      <h3>旁路对照与匿名决策统计</h3>
+      <div id="decisionMetricsSummary" class="tool-log-table">正在读取…</div>
+      <div class="row">
+        <button id="decisionResetMetricsBtn" type="button" class="small danger">清空旁路统计</button>
+        <span id="decisionResetMetricsMsg" class="meta" role="status"></span>
+      </div>
+      <details class="settings-group" id="decisionTracesDetails">
+        <summary>主回合 Dry-Run 完整对照记录（仅 groupWake.dryRun=true 时落盘，上限 500 条）</summary>
+        <div class="settings-content">
+          <div id="decisionTracesMeta" class="meta">尚未加载。</div>
+          <div class="row">
+            <button id="decisionTracesLoadBtn" type="button" class="small">加载最近 50 条</button>
+            <button id="decisionTracesClearBtn" type="button" class="small danger">清空 Dry-Run 记录</button>
+            <span id="decisionTracesMsg" class="meta" role="status"></span>
+          </div>
+          <pre id="decisionTracesOutput" class="meta" style="max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin-top:8px">点击“加载最近 50 条”查看完整对照记录…</pre>
+        </div>
+      </details>
     </section>
 <section id="section-token" data-page="access" hidden class="card">
       <h2>控制台访问令牌</h2>

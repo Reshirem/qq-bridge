@@ -607,7 +607,7 @@ test('native: friend requests wake with metadata only, list details on demand, a
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true }, { 'x-agent-session-id': 'wrong-session' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'forged-flag', approve: true })).httpStatus, 404);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: false, remark: '不允许' })).httpStatus, 400);
-  assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: 'C:\\Users\\admin\\secret' })).httpStatus, 403);
+  assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: '-----BEGIN PRIVATE KEY-----' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: token })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native-flag-1', approve: true, remark: 'x'.repeat(65) })).httpStatus, 400);
 
@@ -962,7 +962,7 @@ test('native: group invites wake with metadata only, card messages render summar
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: true }, { 'x-agent-session-id': 'wrong-session' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'forged-flag', approve: true })).httpStatus, 404);
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: true, reason: '不允许' })).httpStatus, 400);
-  assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: false, reason: 'C:\\Users\\admin\\secret' })).httpStatus, 403);
+  assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: false, reason: '-----BEGIN PRIVATE KEY-----' })).httpStatus, 403);
   assert.equal((await postHandle({ flag: 'native:600010001:50001', approve: false, reason: token })).httpStatus, 403);
 
   const okApprove = await postHandle({ flag: 'native:600010001:50001', approve: true });
@@ -1520,4 +1520,103 @@ test('native video end-to-end: decode, on-demand download with MD5 check, ffmpeg
   assert.equal(fallbackData.ok, true);
   assert.equal(fallbackData.video.fallbackCover, true);
   assert.match(fallbackData.video.text, /仅提供视频封面帧/);
+});
+
+test('group send supports atUserId="all" (@全体成员) while private chat rejects it', async t => {
+  const { once } = await import('node:events');
+  const { NativeQQ } = await import('../src/native-qq.js');
+  const h = await bridgeHarness({ config: { qqBackend: 'native' } });
+  const srv = h.startConsoleServer();
+  t.after(async () => { await new Promise(resolve => srv.close(resolve)); await h.close(); });
+  if (!srv.listening) await once(srv, 'listening');
+  const session = await h.ensureDesktopAgentSession();
+  const { agentToken } = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/desktop-agent.json'), 'utf8'));
+  const headers = {
+    'content-type': 'application/json',
+    'x-console-token': 'fixture-console-token',
+    'x-agent-call': '1',
+    'x-agent-session-id': session,
+    'x-agent-token': agentToken,
+  };
+  const base = `http://127.0.0.1:${srv.address().port}`;
+
+  const okRes = await fetch(`${base}/api/socialV2/send-message`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ key: 'group:456', messages: '大家看下', atUserId: 'all' }),
+  });
+  assert.equal(okRes.status, 200);
+  const sent = h.calls.onebot.find(c => c.action === 'send_group_msg');
+  assert.deepEqual(sent.params.message[0], { type: 'at', data: { qq: 'all' } });
+
+  const badPriv = await fetch(`${base}/api/socialV2/send-message`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ key: 'private:123', messages: 'hi', atUserId: 'all' }),
+  });
+  assert.equal(badPriv.status, 400);
+
+  // NativeQQ + runtime.cjs emit native @全体成员 element (atType=1) without calling uid("all")
+  const net = await import('node:net');
+  const { createInterface } = await import('node:readline');
+  const { default: startNativeRuntime } = await import('./ntqq-probe/runtime.cjs');
+  const oldAuth = globalThis.authData, pending = new Map(), sentElements = [];
+  let sock, lines, listener, next = 0, uidCalled = false;
+  const hello = Promise.withResolvers(), removed = Promise.withResolvers();
+  const svc = {
+    addKernelMsgListener: l => { listener = l; return 1; },
+    removeKernelMsgListener: () => removed.resolve(),
+    generateMsgUniqueId: () => '9901',
+    sendMsg: async (_id, peer, elements) => {
+      sentElements.push({ peer, elements });
+      setImmediate(() => listener.onMsgInfoListUpdate([{
+        msgId: '9902', msgSeq: '2', sendStatus: 2, chatType: 2, peerUid: peer.peerUid, senderUin: '42', guildId: ''
+      }]));
+      return { result: 0 };
+    },
+  };
+  const receiver = {
+    getMsgService: () => svc,
+    getGroupService: () => ({ getGroupMembers: async () => [], getMemberListByUin: async () => [] }),
+    getProfileService: () => ({ getCoreInfo: async () => { uidCalled = true; return null; } }),
+  };
+  const pipeSrv = net.createServer(peer => {
+    sock = peer;
+    lines = createInterface({ input: peer });
+    lines.on('line', line => {
+      const p = JSON.parse(line);
+      if (p.hello) hello.resolve(p);
+      else { pending.get(p.id)?.resolve(p); pending.delete(p.id); }
+    });
+  });
+  t.after(async () => {
+    sock?.destroy(); lines?.close();
+    await new Promise(resolve => pipeSrv.close(resolve));
+    await removed.promise;
+    if (oldAuth === undefined) delete globalThis.authData; else globalThis.authData = oldAuth;
+  });
+  globalThis.authData = { uid: 'u_self', uin: '42' };
+  pipeSrv.listen(0, '127.0.0.1'); await once(pipeSrv, 'listening');
+  startNativeRuntime(receiver, { pipe: { host: '127.0.0.1', port: pipeSrv.address().port }, token: 'fixture' });
+  await hello.promise;
+  const reqId = ++next, reply = Promise.withResolvers();
+  pending.set(reqId, reply);
+  sock.write(JSON.stringify({
+    id: reqId, action: 'send',
+    params: { peer: { chatType: 2, peerUid: '456' }, message: [{ type: 'at', data: { qq: 'all', uid: 'all' } }, { type: 'text', data: { text: '公告' } }] }
+  }) + '\n');
+  const res = await reply.promise;
+  assert.equal(res.error, undefined);
+  assert.equal(res.data?.message_id, '9902');
+  assert.equal(uidCalled, false);
+  assert.equal(sentElements.length, 1);
+  assert.equal(sentElements[0].elements[0].textElement.atType, 1);
+  assert.equal(sentElements[0].elements[0].textElement.content, '@全体成员');
+  assert.equal(sentElements[0].elements[0].textElement.atUid, 'all');
+  // NativeQQ.send_group_msg wrapper skips uid('all') when forwarding at=all
+  let uidInvoked = false;
+  const nqq = new NativeQQ(h.temp);
+  nqq.call = async (_act, payload) => payload;
+  nqq.uid = async () => { uidInvoked = true; return 'should-not-call'; };
+  const built = await nqq.raw('send_group_msg', { group_id: 456, message: [{ type: 'at', data: { qq: 'all' } }] });
+  assert.equal(uidInvoked, false);
+  assert.equal(built.message[0].data.uid, 'all');
 });

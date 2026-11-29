@@ -127,12 +127,13 @@ export class NativeQQ extends EventEmitter {
     const call = rpcStream(child.stdin, child.stdout, packet => {
       if (packet.ready && this.reader === child) {
         this.read = call; this.health.readerReady = true; this.health.readerError = '';
+        if (typeof packet.mediaRoot === 'string' && packet.mediaRoot) this.mediaRoot = packet.mediaRoot;
         this.emit('reader-ready');
       }
     });
     child.once('close', () => {
       if (this.reader !== child) return;
-      this.read = null; this.reader = null; this.health.readerReady = false;
+      this.read = null; this.reader = null; this.mediaRoot = ''; this.health.readerReady = false;
       this.health.readerError = last.trim().split('\n').at(-1) || '只读连接已结束';
       if (!this.closed && this.socket) this.readerRetry = setTimeout(() => this.startReader(hello), 30000);
     });
@@ -146,6 +147,7 @@ export class NativeQQ extends EventEmitter {
         clearTimeout(timeout);
         this.socket = socket; this.call = call;
         this.account = packet.account;
+        this.mediaRoot = '';
         Object.assign(this.health, {connected: true, accountOnline: true, hint: ''});
         this.startReader(packet);
         this.emit('open');
@@ -169,7 +171,7 @@ export class NativeQQ extends EventEmitter {
       clearTimeout(timeout);
       if (socket !== this.socket) return;
       this.socket = null; this.call = null;
-      clearTimeout(this.readerRetry); this.reader?.kill(); this.reader = null; this.read = null;
+      clearTimeout(this.readerRetry); this.reader?.kill(); this.reader = null; this.read = null; this.mediaRoot = '';
       Object.assign(this.health,{connected:false, readerReady:false, accountOnline:false, hint:'等待重新连接桌面 QQ'});
       this.emit('close'); this.retry();
     });
@@ -516,7 +518,13 @@ export class NativeQQ extends EventEmitter {
       const peer = await this.peer(action === 'send_group_msg' ? 'group' : 'private',p.group_id ?? p.user_id);
       const message = [];
       for (const seg of p.message) {
-        message.push(seg.type === 'at' ? {...seg,data:{...seg.data,uid:await this.uid(seg.data.qq)}} : seg);
+        if (seg.type === 'at') {
+          const qq = String(seg.data?.qq ?? '');
+          const uid = qq.toLowerCase() === 'all' ? 'all' : await this.uid(qq);
+          message.push({ ...seg, data: { ...seg.data, ...(qq.toLowerCase() === 'all' ? { qq: 'all' } : {}), uid } });
+        } else {
+          message.push(seg);
+        }
       }
       return call('send',{peer,message});
     }

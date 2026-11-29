@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { NodeApiClient, unwrap, discoverDshLaunchToken, discoverDshBaseUrl, requireSequencedSessionProjection } from './dsh-client.js';
 import { mdToPlain, truncateText, truncateTextTail, validateQQOutboundText } from './md-to-plain.js';
 import { parseQQCard, formatQQCardText, extractCardsFromSegments } from './qq-card.js';
-import { SENSITIVE_RE } from './sensitive.js';
+import { containsKnownSecret, redactKnownSecrets, SENSITIVE_RE } from './sensitive.js';
 const QQ_UNREAD_LIMIT = 500;
 const QQ_HISTORY_TEXT_MAX_CHARS = 1000;
 const QQ_HISTORY_TAIL_MAX_CHARS = 200;
@@ -73,6 +73,11 @@ import {
   organizerTranscriptRecords,
   successfulAgentRestBoundaries
 } from './memory-organizer.js';
+import {
+  normalizeDecisionConfig,
+  validateDecisionSettingsInput,
+  createDecisionService,
+} from './decision-service.js';
 import { buildPatches, patchFileFor } from '../scripts/build-agent-preset-patches.mjs';
 import {
   mergeStickerLibrary,
@@ -259,10 +264,6 @@ function validateMemoryProvider(value, label, current, kind) {
     try { url = new URL(endpoint); } catch { throw new Error(`${label} Endpoint 必须是有效的 HTTP(S) 地址`); }
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
       throw new Error(`${label} Endpoint 只允许不含凭据、查询参数或片段的 HTTP(S) 地址`);
-    }
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (url.protocol === 'http:' && !['127.0.0.1', 'localhost', '::1'].includes(host)) {
-      throw new Error(`${label} 外部 Endpoint 必须使用 HTTPS；HTTP 仅允许本机回环地址`);
     }
   }
   const result = { endpoint, model };
@@ -670,8 +671,39 @@ function presetStatus(name) {
   };
 }
 
-// 已知的全局 agent token：日志/活动/出站文本统一脱敏，防止令牌被模型泄露到 QQ。
+// 已知的全局 agent token 与运行期内部密钥：日志/活动/出站文本统一脱敏并拦截外发。
 const KNOWN_AGENT_TOKENS = new Set();
+const KNOWN_RUNTIME_SECRETS = new Set();
+
+function addRuntimeSecret(value) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  if (s.length >= 16) KNOWN_RUNTIME_SECRETS.add(s);
+}
+
+function knownRuntimeSecrets() {
+  return [...KNOWN_AGENT_TOKENS, ...KNOWN_RUNTIME_SECRETS];
+}
+
+function refreshKnownRuntimeSecrets(currentCfg) {
+  const readSecretFile = (file) => {
+    try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
+  };
+  addRuntimeSecret(currentCfg?.consoleToken);
+  addRuntimeSecret(currentCfg?.dsh?.authToken);
+  addRuntimeSecret(currentCfg?.memory?.apiKey);
+  addRuntimeSecret(currentCfg?.webSearch?.apiKey);
+  addRuntimeSecret(currentCfg?.decision?.apiKey);
+  addRuntimeSecret(currentCfg?.decision?.roleProfile?.apiKey);
+  addRuntimeSecret(readSecretFile(A_MEMORIX_PROVIDER_KEYS.embedding));
+  addRuntimeSecret(readSecretFile(A_MEMORIX_PROVIDER_KEYS.llm));
+  addRuntimeSecret(readSecretFile(path.join(A_MEMORIX_STATE_DIR, 'secrets', 'sticker-api-key')));
+  addRuntimeSecret(readSecretFile(path.join(STATE_DIR, 'console-token')));
+  const decSecrets = readJsonSafe(path.join(STATE_DIR, 'decision-secrets.json'), null, false);
+  if (decSecrets && typeof decSecrets === 'object') {
+    addRuntimeSecret(decSecrets.mainText);
+    addRuntimeSecret(decSecrets.roleText);
+  }
+}
 
 // 读取 DSH 模型能力的在途 Promise：withTimeout 只做 Promise.race，不会取消底层 RPC，
 // 因此并发刷新会各自留下一个不可取消的请求。这里做去重，同一时刻只发一个。
@@ -699,18 +731,9 @@ function normalizeDshModelValue(value, label) {
   return v;
 }
 
-// 敏感文本脱敏：把 SENSITIVE_RE 命中的片段替换为 ***，供日志/反馈/活动记录写入前使用。
-// SENSITIVE_RE 未带 g 标志，这里动态补 g 以替换所有命中片段。
+// 仅对 PEM 私钥块与运行期已知内部令牌/密钥脱敏，不再误伤正常聊天中的路径或常见词汇。
 function redactSensitiveText(text) {
-  let raw = String(text ?? '');
-  try {
-    const flags = SENSITIVE_RE.flags.includes('g') ? SENSITIVE_RE.flags : SENSITIVE_RE.flags + 'g';
-    raw = raw.replace(new RegExp(SENSITIVE_RE.source, flags), '***');
-  } catch {}
-  for (const token of KNOWN_AGENT_TOKENS) {
-    if (token && raw.includes(token)) raw = raw.split(token).join('***');
-  }
-  return raw;
+  return redactKnownSecrets(text, knownRuntimeSecrets());
 }
 
 // 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
@@ -862,6 +885,7 @@ function loadConfig() {
     // 只用于首次迁移旧账本。
     pricing: file.pricing ?? null,
     socialV2: qqChannelConfig(file.socialV2),
+    decision: normalizeDecisionConfig(file.decision),
   };
 
   // Keep explicit credentials distinct from a token discovered from the local DSH logs.
@@ -1230,9 +1254,24 @@ function canonicalV2Key(key) {
   return `${m[1]}:${id}`;
 }
 
+function buildAtSegment(kind, atUserId) {
+  if (atUserId === undefined || atUserId === null) return null;
+  const raw = String(atUserId).trim();
+  if (!raw) return null;
+  if (raw.toLowerCase() === 'all') {
+    if (kind !== 'group') throw Object.assign(new Error('私聊不支持 @全体成员'), { statusCode: 400 });
+    return { type: 'at', data: { qq: 'all' } };
+  }
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw Object.assign(new Error('atUserId 必须是正整数 QQ 号或 all（群聊 @全体成员）'), { statusCode: 400 });
+  }
+  return { type: 'at', data: { qq: raw } };
+}
+
 // ── 主流程 ──────────────────────────────────────────────────────────────────
 async function main() {
   const cfg = loadConfig();
+  refreshKnownRuntimeSecrets(cfg);
   const incomingImagePrefetchQueue = [];
   const incomingImagePrefetchJobs = new Map();
   let incomingImagePrefetchActive = 0;
@@ -1276,11 +1315,49 @@ async function main() {
 
   const feedbackTimes = new Map(); // key -> [timestamp]：AI 反馈限频（内存态）
 
+  // ── 决策模型预筛与唤醒画像服务 ───────────────────────────────────────────
+  const decisionShutdown = new AbortController();
+  const decisionService = createDecisionService({
+    stateDir: STATE_DIR,
+    getConfig: () => cfg.decision,
+    readActiveRole: () => {
+      const roleName = readRoleState()?.role;
+      if (!roleName) return null;
+      try {
+        return { name: roleName, content: readRoleContent(roleName) };
+      } catch {
+        return { name: roleName, content: '' };
+      }
+    },
+    readMemoryLlmProvider: () => {
+      const llm = memoryProviderSettings().llm;
+      if (!llm?.configured) return { configured: false };
+      let keyVal = '';
+      try {
+        if (fs.existsSync(A_MEMORIX_PROVIDER_KEYS.llm)) {
+          keyVal = fs.readFileSync(A_MEMORIX_PROVIDER_KEYS.llm, 'utf8').trim();
+        }
+      } catch {}
+      return { ...llm, key: keyVal };
+    },
+    atomicWriteJson,
+    readJsonSafe,
+    log,
+    redactText: redactSensitiveText,
+  });
+  const warmDecisionRoleProfile = () => {
+    if (cfg.decision?.enabled && cfg.decision?.modules?.groupWake?.enabled) {
+      void decisionService.getRoleProfile({ forceRefresh: false, signal: decisionShutdown.signal }).catch(() => {});
+    }
+  };
+  warmDecisionRoleProfile();
+
   // ── QQ 会话表情包缓存 ───────────────────────────────────────────────────
   let chatLearning = null;
   let chatLearningError = '';
   const activeLearningSessions = new Set();
   const learningImageBatches = new Map();
+  const batchStickerFilterEvals = new Map();
   const learningAssets = createLearningAssets(path.join(STATE_DIR, 'learned-stickers'));
   try {
     chatLearning = createChatLearningStore(CHAT_LEARNING_FILE, { legacyFile: path.join(STATE_DIR, 'slang.json'), persist: atomicWriteJson });
@@ -1302,6 +1379,7 @@ async function main() {
     },
     log,
     prepareImages: async (batch, config, signal) => {
+      batchStickerFilterEvals.clear();
       const images = [];
       const known = new Set(chatLearning.snapshot().stickers.filter(e => e.scope === batch.key).map(e => e.id));
       for (const message of batch.messages) {
@@ -1315,6 +1393,35 @@ async function main() {
           if (!prep.ok) throw new Error(`学习图片归一化失败：${prep.error}`);
           const asset = learningAssets.put(fetched.buffer);
           if (known.has(asset.id) || images.some(i => i.id === asset.id)) continue;
+          if (cfg.decision?.enabled && cfg.decision?.modules?.stickerFilter?.enabled) {
+            let filterBuf = prep.buffer;
+            let filterMime = prep.mimeType;
+            if (mimeType !== 'image/gif') {
+              const dim = cfg.decision.modules.stickerFilter.maxDimension || 512;
+              const thumb = await normalizeImageForModel(fetched.buffer, mimeType, {
+                ...modelMediaLimits,
+                maxLongEdge: dim,
+                maxModelBytes: 300 * 1024,
+                label: '表情预筛',
+              });
+              if (thumb.ok) {
+                filterBuf = thumb.buffer;
+                filterMime = thumb.mimeType;
+              }
+            }
+            const filterRes = await decisionService.evaluateStickerImage({
+              scopeKey: batch.key,
+              assetId: asset.id,
+              mimeType: filterMime,
+              buffer: filterBuf,
+              signal,
+            });
+            if (filterRes?.evaluated) batchStickerFilterEvals.set(asset.id, filterRes);
+            if (filterRes?.shouldReject) {
+              log(`[decision] 表情预筛跳过非表情图 ${asset.id.slice(0, 8)} (${filterRes.category}, conf=${filterRes.confidence.toFixed(2)})`);
+              continue;
+            }
+          }
           images.push({ ...asset, mimeType: prep.mimeType, data: prep.buffer.toString('base64'), note: prep.note || '', evidence: { key: batch.key, messageId: message.messageId, userId: message.userId, id: message.id } });
         }
       }
@@ -1322,6 +1429,13 @@ async function main() {
     },
     analyze: runVisualLearning,
     afterBatch: archiveLearningAfterBatch,
+    onComplete: ({ result }) => {
+      const kept = new Set((result?.stickers || []).filter(s => s?.isSticker).map(s => s.id));
+      for (const [assetId, evalRes] of batchStickerFilterEvals) {
+        decisionService.recordStickerFilterOutcome(evalRes, kept.has(assetId));
+      }
+      batchStickerFilterEvals.clear();
+    },
   }) : null;
   async function autoArchiveBackgroundSessions(cleanup) {
     if (!dshReady) return;
@@ -1454,8 +1568,11 @@ async function main() {
       },
     }),
     knownIds: async () => {
-      const directory = /^[1-9]\d+$/.test(selfUserId)
-        ? path.join(os.homedir(), 'Documents', 'Tencent Files', selfUserId, 'nt_qq', 'nt_data', 'Emoji', 'marketface') : null;
+      const baseRoot = typeof bot?.mediaRoot === 'string' && bot.mediaRoot
+        ? bot.mediaRoot
+        : (/^[1-9]\d+$/.test(selfUserId)
+          ? path.join(os.homedir(), 'Documents', 'Tencent Files', selfUserId, 'nt_qq', 'nt_data') : null);
+      const directory = baseRoot ? path.join(baseRoot, 'Emoji', 'marketface') : null;
       return [...seenMarketIds, ...await localMarketPackIds(directory, path.join(STATE_DIR, 'market-sticker-packs'))];
     },
   });
@@ -1620,11 +1737,8 @@ async function main() {
       if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数（消息 id 可能为负数）');
       segments.push({ type: 'reply', data: { id: rid } });
     }
-    if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
-      const at = String(atUserId).trim();
-      if (!/^\d+$/.test(at)) throw new Error('atUserId 必须是正整数 QQ 号，且不能为 all');
-      segments.push({ type: 'at', data: { qq: at } });
-    }
+    const atSegment = buildAtSegment(kind, atUserId);
+    if (atSegment) segments.push(atSegment);
     const nativeMarket = learned?.source === 'market';
     const summary = nativeMarket ? (learned.name ? `[${learned.name}]` : '[商城表情]') : '';
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
@@ -1917,15 +2031,38 @@ async function main() {
   }
   async function analyzeCuratorGroup(group) {
     const preset = 'memory-curator', task = curatorTask(group), signal = curatorShutdown.signal;
+    let evalResult = null;
+    if (cfg.decision?.enabled && cfg.decision?.modules?.memoryCurator?.enabled) {
+      evalResult = await decisionService.evaluateCuratorGroup({ group, signal });
+      if (evalResult?.shouldSkipKeep) {
+        return {
+          text: JSON.stringify({
+            action: 'keep',
+            members: [],
+            content: '',
+            reason: '决策模型高置信判定无需整理，保留原文。',
+          }),
+        };
+      }
+    }
+    const finishCuratorText = (out) => {
+      if (evalResult?.evaluated && out?.text) {
+        try {
+          const parsed = JSON.parse(String(out.text).trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
+          if (parsed?.action) decisionService.recordCuratorOutcome(evalResult, parsed.action);
+        } catch {}
+      }
+      return out;
+    };
     const model = { provider:cfg.dsh.provider, model:cfg.dsh.model, reasoningEffort:cfg.dsh.reasoningEffort };
     const sessionId = dshPresetIds.includes(preset)
       ? await createBackgroundSession('memory-curator-workspace', '旧记忆回顾', preset) : '';
     if (!sessionId) {
       const cli = memoryOrganizerCliLaunch(cfg.memoryOrganizer.cliPath);
       const capabilities = await getMemoryOrganizerCliCapabilities(cli);
-      return runLearningHeadless({ cli, approvalPolicy:capabilities.approvalPolicy, root:ROOT, stateDir:STATE_DIR,
+      return finishCuratorText(await runLearningHeadless({ cli, approvalPolicy:capabilities.approvalPolicy, root:ROOT, stateDir:STATE_DIR,
         model, provider:memoryOrganizerDesktopProvider(model), task, images:[], mode:'curator', signal,
-        onUsage:(sid,ev) => tokenLedger.ingestSample({sessionId:sid, feature:'curator', ...model, turn:ev.turn, step:ev.step, seq:-1, usage:ev.usage}) });
+        onUsage:(sid,ev) => tokenLedger.ingestSample({sessionId:sid, feature:'curator', ...model, turn:ev.turn, step:ev.step, seq:-1, usage:ev.usage}) }));
     }
     let text = '';
     try {
@@ -1936,7 +2073,7 @@ async function main() {
           if (event.type === 'assistant/message') text = backgroundAnswerText(event.data);
           tokenLedger.ingestEvent({sessionId,feature:'curator',...model,event});
         } });
-      return {text};
+      return finishCuratorText({text});
     } finally {
       try { unwrap(await withTimeout(api.workspace.archiveSession({sessionId}), DSH_CONTROL_TIMEOUT_MS, 'archiveSession'), 'archiveSession'); }
       catch (e) { log('旧记忆回顾会话归档失败：' + redactSensitiveText(e.message)); }
@@ -2952,9 +3089,8 @@ async function main() {
       omitNoticePlaceholders: evidenceVersion >= 3, compactDesktopToolResults: evidenceVersion >= 4,
       recoverSpilledQQReads: evidenceVersion >= 5, upgradeCardPlaceholders: evidenceVersion >= 6
     });
-    if (transcript.incomplete) {
-      const reasons = transcript.incompleteReasons?.slice(0, 5).join('；');
-      throw new Error(`源 DSH 记录不完整；未推进整理游标${reasons ? `：${reasons}` : ''}`);
+    if (transcript.warnings?.length) {
+      log(`独立记忆整理提示（任务 ${activeJob.jobId}，已降级保留）：${transcript.warnings.slice(0, 3).join('；')}`);
     }
     const events = transcript.events;
     if (!events.length) {
@@ -2968,10 +3104,10 @@ async function main() {
     const chunks = chunkMemoryOrganizerEvents(events);
     if (!chunks.length) throw new Error('源 DSH 范围没有可处理的完整事件');
     const previousProgress = activeJob.progress ?? {};
-    if (Number.isSafeInteger(previousProgress.total) && previousProgress.total !== chunks.length) {
+    const checkpointChunks = Math.max(0, Math.min(chunks.length, Number(previousProgress.completed) || 0));
+    if (checkpointChunks > 0 && Number.isSafeInteger(previousProgress.total) && previousProgress.total !== chunks.length) {
       throw new Error('重试时源事件分段数量已变化；为避免幂等 ID 错位，保留任务待人工处理');
     }
-    const checkpointChunks = Math.max(0, Math.min(chunks.length, Number(previousProgress.completed) || 0));
     const recoveredState = await readMemoryOrganizerCompletedChunks(organizerSessionIds, activeJob.jobId, chunks.length, { recovering: true });
     const recoveredChunks = recoveredState.receipts;
     let hostSession = recoveredState.lastPreset === 'memory-organizer';
@@ -3289,6 +3425,7 @@ async function main() {
     // 改配置 / 发消息 / 读聊天记录的接口会变成完全免鉴权，而 Host 白名单只挡跨机访问、
     // 挡不住本机进程。这里改成失败关闭：宁可启动时报错，也不要静默开着一个无鉴权的管理 API。
     if (!consoleToken) throw new Error('控制台令牌为空：拒绝以无鉴权方式启动控制台 API');
+    addRuntimeSecret(consoleToken);
     if (!tokenValid && configuredToken) log(`控制台 config.consoleToken 长度/字符不合法，已忽略并回退到自动生成令牌`);
     if (!configuredToken) log(`控制台未配置 consoleToken，已自动生成：${String(consoleToken).slice(0, 6)}…（完整值保存在 state/console-token）`);
     // MCP 工具使用唯一 desktop-agent token；控制台/管理端请求不带此头，仍走 consoleToken 管理通道。
@@ -3752,8 +3889,104 @@ async function main() {
           if (body.action === 'pause') worker.pause(true);
           else if (body.action === 'resume') { worker.pause(false); scheduleCurator(); }
           else if (body.action === 'undo') await worker.undo(body.id);
+          else if (body.action === 'prune_superseded') {
+            const pruned = await worker.pruneSuperseded();
+            sendJson({ ok: true, pruned, curator: worker.status() });
+            return;
+          }
           else { sendJson({ok:false,error:'未知回顾操作'},400); return; }
           sendJson({ok:true,curator:worker.status()}); return;
+        }
+        if (url.pathname.startsWith('/api/decision/')) {
+          if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+            sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
+            return;
+          }
+          if (req.method === 'GET' && url.pathname === '/api/decision/status') {
+            sendJson({ ok: true, decision: decisionService.getStatus() });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/decision/settings') {
+            const body = await readBody();
+            let validated;
+            try {
+              validated = validateDecisionSettingsInput(body, cfg.decision);
+            } catch (error) {
+              sendJson({ ok: false, error: error?.message ?? '决策设置无效' }, 400);
+              return;
+            }
+            const configFile = path.join(ROOT, 'config.json');
+            try {
+              const file = readConfigObject(configFile);
+              atomicWriteConfigJson(configFile, { ...file, decision: validated.nextConfig });
+              decisionService.applySecretsUpdate(validated.mainSecretAction, validated.roleSecretAction);
+              cfg.decision = validated.nextConfig;
+              refreshKnownRuntimeSecrets(cfg);
+              warmDecisionRoleProfile();
+              log('控制台：决策模型配置已更新');
+              sendJson({ ok: true, decision: decisionService.getStatus() });
+            } catch (error) {
+              sendJson({ ok: false, error: `写入 config.json 失败：${error?.message ?? error}` }, 500);
+            }
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/decision/test') {
+            const body = await readBody();
+            const testModel = typeof body.model === 'string' && body.model.trim() && body.model.trim().length <= 160
+              ? body.model.trim()
+              : undefined;
+            const testProvider = typeof body.provider === 'string' && body.provider.trim()
+              ? body.provider.trim()
+              : undefined;
+            const testEndpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : undefined;
+            const draftKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
+            const clearApiKey = body.clearApiKey === true;
+            const apiKeyEnv = typeof body.apiKeyEnv === 'string' ? body.apiKeyEnv.trim() : undefined;
+            const res = await decisionService.testConnection({
+              model: testModel,
+              provider: testProvider,
+              endpoint: testEndpoint,
+              draftKey,
+              clearApiKey,
+              apiKeyEnv,
+              signal: decisionShutdown.signal,
+            });
+            sendJson(res, res.ok ? 200 : 400);
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/decision/role-profile/refresh') {
+            const rp = await decisionService.getRoleProfile({ forceRefresh: true, signal: decisionShutdown.signal });
+            sendJson({
+              ok: !rp.error,
+              roleProfile: decisionService.getStatus().roleProfile,
+              ...(rp.error ? { error: rp.error } : {}),
+            }, rp.error ? 400 : 200);
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/decision/breakers/reset') {
+            decisionService.resetBreakers();
+            log('控制台：已手动重置决策模型熔断与降级状态');
+            sendJson({ ok: true, decision: decisionService.getStatus() });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/decision/metrics/reset') {
+            decisionService.resetMetrics();
+            sendJson({ ok: true, decision: decisionService.getStatus() });
+            return;
+          }
+          if (req.method === 'GET' && url.pathname === '/api/decision/traces') {
+            const rawLimit = url.searchParams.get('limit');
+            sendJson(decisionService.readDryRunTraces(rawLimit ? { limit: rawLimit } : {}));
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/decision/traces/clear') {
+            decisionService.clearDryRunTraces();
+            log('控制台：已清空 groupWake dry-run 完整对照记录');
+            sendJson({ ok: true, cleared: true, decision: decisionService.getStatus() });
+            return;
+          }
+          sendJson({ ok: false, error: '未知决策模型接口' }, 404);
+          return;
         }
         if (url.pathname === '/api/memory/organizer') {
           if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
@@ -4045,6 +4278,7 @@ async function main() {
             sendJson({ ok: false, error: String(error?.message ?? error).slice(0, 700) }, 400);
             return;
           }
+          refreshKnownRuntimeSecrets(cfg);
           const stable = (value) => JSON.stringify({
             embedding: { endpoint: value.embedding.endpoint, model: value.embedding.model, dimension: value.embedding.dimension },
             llm: { endpoint: value.llm.endpoint, model: value.llm.model, maxTokens: value.llm.maxTokens, temperature: value.llm.temperature }
@@ -4145,10 +4379,12 @@ async function main() {
               return;
             }
             writeRoleState(name);
+            warmDecisionRoleProfile();
             log(`控制台：当前人格卡已设为 ${name}，后续 DSH 提示词组装时生效`);
             sendJson({ ok: true, role: name });
           } else {
             writeRoleState(null);
+            warmDecisionRoleProfile();
             log('控制台：当前人格卡已清除，后续 DSH 提示词组装时生效');
             sendJson({ ok: true, role: null });
           }
@@ -4245,6 +4481,7 @@ async function main() {
           catch (error) { sendJson({ ok: false, error: error.message }, 400); return; }
           if (!fs.existsSync(roleFilePath(name))) { sendJson({ ok: false, error: `人格「${name}」不存在` }, 404); return; }
           writeRoleContent(name, content);
+          if (readRoleState().role === name) warmDecisionRoleProfile();
           log(`控制台：更新人格「${name}」（${roleCharCount(content)} 字符，约 ${estimateRoleTokens(content)} tokens）`);
           sendJson({
             ok: true,
@@ -4266,7 +4503,10 @@ async function main() {
           fs.renameSync(roleFilePath(from), roleFilePath(to));
           const rs = readRoleState();
           const switched = rs.role === from;
-          if (switched) writeRoleState(to);
+          if (switched) {
+            writeRoleState(to);
+            warmDecisionRoleProfile();
+          }
           log(`控制台：人格重命名「${from}」→「${to}」${switched ? '（当前启用中，已跟随切换）' : ''}`);
           sendJson({ ok: true, role: to, renamed: true, currentFollowed: switched });
           return;
@@ -5010,6 +5250,7 @@ async function main() {
           cfg.consoleToken = generated ? '' : newToken;
           atomicWriteText(path.join(STATE_DIR, 'console-token'), newToken);
           consoleToken = newToken;
+          addRuntimeSecret(consoleToken);
           res.setHeader('set-cookie', consoleCookieHeader());
           log(`控制台：访问令牌已${generated ? '重新生成' : '手动修改'}（不记录完整值）`);
           sendJson({ ok: true, token: newToken, generated });
@@ -5023,7 +5264,7 @@ async function main() {
           const message = String(body.message ?? '').trim();
           if (!Number.isFinite(id) || id <= 0) { sendJson({ ok: false, error: '目标 id 无效' }, 400); return; }
           if (!message) { sendJson({ ok: false, error: '消息不能为空' }, 400); return; }
-          if (SENSITIVE_RE.test(message)) { sendJson({ ok: false, error: '消息含敏感信息，已阻止发送' }, 403); return; }
+          if (containsKnownSecret(message, knownRuntimeSecrets())) { sendJson({ ok: false, error: '消息包含内部令牌或私钥，已阻止发送' }, 403); return; }
           if (!allowed(kind, id, cfg)) { sendJson({ ok: false, error: `目标不在白名单内（${kind} ${id}），请先加入白名单` }, 403); return; }
 
           try {
@@ -5135,6 +5376,9 @@ async function main() {
           });
           const keptMessages = messages.slice(0, fitted.messages.length);
           const nextAfterSeq = keptMessages.at(-1)?.seq ?? afterSeq ?? 0;
+          if (req.headers['x-agent-token'] && key.startsWith('group:')) {
+            decisionService.recordGroupRead(key, { source: 'unread', count: keptMessages.length });
+          }
           sendQQReadResult(key, st, {
             ok: true, key, nextAfterSeq, hasMore: st.unread.some(m => m.seq > nextAfterSeq),
             ...(fitted.truncated ? { partial: true } : {}),
@@ -5259,6 +5503,9 @@ async function main() {
               st.coldLastTriggeredAt = now;
               hotGroupPending.delete(key);
               scheduleGroupAttentionTimer();
+            }
+            if (req.headers['x-agent-token'] && key.startsWith('group:')) {
+              decisionService.recordGroupRead(key, { source: anchor ? 'history_page' : 'history', count: messages.length });
             }
             sendQQReadResult(key, st, {
               ...historyEnvelope,
@@ -5485,8 +5732,8 @@ async function main() {
           }
           for (let i = 0; i < messages.length; i++) {
             const msg = messages[i];
-            if (SENSITIVE_RE.test(msg)) {
-              sendJson({ ok: false, error: '消息含敏感信息，已阻止发送' }, 403);
+            if (containsKnownSecret(msg, knownRuntimeSecrets())) {
+              sendJson({ ok: false, error: '消息包含内部令牌或私钥，已阻止发送' }, 403);
               return;
             }
             const formatCheck = validateQQOutboundText(msg, i);
@@ -5582,8 +5829,8 @@ async function main() {
           }
           for (let i = 0; i < messages.length; i++) {
             const msg = messages[i];
-            if (SENSITIVE_RE.test(msg)) {
-              sendJson({ ok: false, error: '消息含敏感信息，已阻止发送' }, 403);
+            if (containsKnownSecret(msg, knownRuntimeSecrets())) {
+              sendJson({ ok: false, error: '消息包含内部令牌或私钥，已阻止发送' }, 403);
               return;
             }
             const formatCheck = validateQQOutboundText(msg, i);
@@ -5755,9 +6002,9 @@ async function main() {
             sendJson({ ok: false, error: '拒绝好友申请时不能设置备注 remark' }, 400);
             return;
           }
-          if ((remark && (SENSITIVE_RE.test(remark) || redactKnownTokensOnly(remark) !== remark))
-            || (reason && (SENSITIVE_RE.test(reason) || redactKnownTokensOnly(reason) !== reason))) {
-            sendJson({ ok: false, error: '备注或拒绝理由含敏感信息，已阻止提交' }, 403);
+          if ((remark && containsKnownSecret(remark, knownRuntimeSecrets()))
+            || (reason && containsKnownSecret(reason, knownRuntimeSecrets()))) {
+            sendJson({ ok: false, error: '备注或拒绝理由包含内部令牌或私钥，已阻止提交' }, 403);
             return;
           }
           const findTarget = () => {
@@ -5904,8 +6151,8 @@ async function main() {
             sendJson({ ok: false, error: '同意群邀请时不需要拒绝理由 reason' }, 400);
             return;
           }
-          if (reason && (SENSITIVE_RE.test(reason) || redactKnownTokensOnly(reason) !== reason)) {
-            sendJson({ ok: false, error: '拒绝理由含敏感信息，已阻止提交' }, 403);
+          if (reason && containsKnownSecret(reason, knownRuntimeSecrets())) {
+            sendJson({ ok: false, error: '拒绝理由包含内部令牌或私钥，已阻止提交' }, 403);
             return;
           }
           const findTarget = () => {
@@ -6105,7 +6352,7 @@ async function main() {
             st.lastAiReplyAt = now;
             st.lastActionAt = now;
             saveSocialV2State(key);
-            markConversationActiveAfterSend(key, Date.now());
+            markConversationActiveAfterSend(key, Date.now(), { kind: 'sticker', label });
             log(`[sticker] 工具发送表情 ${key}: ${sent.entry?.id || stickerId}`);
             appendActivity(`${key} [sticker] 工具发送表情：${label}`);
             sendJson({ ok: true, key, sticker: sent.entry, messageId: sent.messageId,
@@ -6902,7 +7149,7 @@ async function main() {
             quotedInfo = resolved.info;
             actualReplyToMessageId = resolved.messageId;
           }
-          if (SENSITIVE_RE.test(message)) { sendJson({ ok: false, error: '消息含敏感信息，已阻止发送' }, 403); return; }
+          if (containsKnownSecret(message, knownRuntimeSecrets())) { sendJson({ ok: false, error: '消息包含内部令牌或私钥，已阻止发送' }, 403); return; }
           try {
             const sentMessages = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId);
             recordSentMessagesV2(key, sentMessages);
@@ -6953,11 +7200,7 @@ async function main() {
   // QQ 发送队列（顺序发送 + 间隔，避免触发频率限制）
   let sendChain = Promise.resolve();
   function redactKnownTokensOnly(text) {
-    let s = String(text ?? '');
-    for (const token of KNOWN_AGENT_TOKENS) {
-      if (token && s.includes(token)) s = s.split(token).join('***');
-    }
-    return s;
+    return redactKnownSecrets(text, knownRuntimeSecrets());
   }
 
   async function sendQQMessage(kind, id, message, replyToMessageId, atUserId = null) {
@@ -6967,17 +7210,12 @@ async function main() {
       if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数（消息 id 可能为负数）');
       segments.push({ type: 'reply', data: { id: rid } });
     }
-    if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
-      const at = String(atUserId).trim();
-      // 只允许正整数 QQ 号，禁止 @all，避免被滥用成 @全体成员
-      if (!/^\d+$/.test(at)) throw new Error('atUserId 必须是正整数 QQ 号，且不能为 all');
-      segments.push({ type: 'at', data: { qq: at } });
-    }
+    const atSegment = buildAtSegment(kind, atUserId);
+    if (atSegment) segments.push(atSegment);
     const rawMessage = String(message ?? '');
-    const hasKnownToken = [...KNOWN_AGENT_TOKENS].some((t) => t && rawMessage.includes(t));
-    if (hasKnownToken) {
-      log(`发送内容包含会话令牌，已阻止发送 (${kind}:${id})`);
-      throw new Error('发送内容包含会话令牌，已阻止发送');
+    if (containsKnownSecret(rawMessage, knownRuntimeSecrets())) {
+      log(`发送内容包含内部令牌或私钥，已阻止发送 (${kind}:${id})`);
+      throw new Error('发送内容包含内部令牌或私钥，已阻止发送');
     }
     segments.push({ type: 'text', data: { text: rawMessage } });
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
@@ -7250,13 +7488,44 @@ async function main() {
     }
   }
 
+  function nativeMediaRoots() {
+    const roots = [];
+    if (typeof bot?.mediaRoot === 'string' && bot.mediaRoot) roots.push(bot.mediaRoot);
+    if (selfUserId) {
+      roots.push(path.join(os.homedir(), 'Documents', 'Tencent Files', String(selfUserId), 'nt_qq', 'nt_data'));
+    }
+    return roots;
+  }
+
+  function hasAccountNtDataSubpath(realPath) {
+    if (!selfUserId) return false;
+    const parts = path.normalize(String(realPath)).split(path.sep).filter(Boolean);
+    const fold = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+    const uid = String(selfUserId);
+    for (let i = 0; i <= parts.length - 4; i += 1) {
+      if (fold(parts[i]) === fold(uid) && fold(parts[i + 1]) === 'nt_qq' && fold(parts[i + 2]) === 'nt_data') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isWithinRoot(rootDir, targetReal) {
+    try {
+      const rootReal = fs.realpathSync(rootDir);
+      const relative = path.relative(rootReal, targetReal);
+      return !!relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    } catch {
+      return false;
+    }
+  }
+
   function isSafeNativeMediaPath(filePath) {
     try {
       if (!selfUserId) return false;
       const real = fs.realpathSync(String(filePath));
-      const mediaRoot = fs.realpathSync(path.join(os.homedir(), 'Documents', 'Tencent Files', String(selfUserId), 'nt_qq', 'nt_data'));
-      const relative = path.relative(mediaRoot, real);
-      return !!relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+      if (!fs.statSync(real).isFile()) return false;
+      return nativeMediaRoots().some((rootDir) => isWithinRoot(rootDir, real)) || hasAccountNtDataSubpath(real);
     } catch {
       return false;
     }
@@ -8390,9 +8659,13 @@ async function main() {
     }
   }
 
-  function markConversationActiveAfterSend(key, now = Date.now()) {
+  let groupWakeEvaluationInFlight = false;
+  const deferredGroupWakeKeys = new Set();
+
+  function markConversationActiveAfterSend(key, now = Date.now(), meta = null) {
     const canonical = canonicalV2Key(key);
     if (!canonical) return;
+    decisionService.recordGroupReply(canonical, meta || {});
     const { hotWindowMs } = groupAttentionConfig();
     if (canonical.startsWith('group:')) {
       const st = getSocialV2State(canonical);
@@ -8470,7 +8743,7 @@ async function main() {
     clearGroupAttentionTimer();
     if (!cfg.socialV2.enabled || ['sleeping', 'stopped', 'recovering'].includes(desktopAgentLifecycle)) return;
     // P2 (热群跟进) and P3 (冷群低优余光) NEVER interrupt or steer an active turn.
-    if (desktopAgentTurnActive) return;
+    if (desktopAgentTurnActive || groupWakeEvaluationInFlight) return;
     if (desktopAttentionQueue.size > 0 || (desktopAgentPendingWakeReason && desktopAgentPendingWakeReason !== '')) return;
     const now = Date.now();
     const { privateActiveMs, coldAggregateMs, coldCooldownMs } = groupAttentionConfig();
@@ -8529,9 +8802,240 @@ async function main() {
     groupAttentionTimer.unref?.();
   }
 
+  function triggerQueuedGroupAttention() {
+    if (desktopAgentLifecycle === 'idle') {
+      desktopAgentLifecycle = 'active';
+      desktopAgentPendingWakeReason = 'qq-attention';
+      saveDesktopAgentState();
+      scheduleDesktopAttentionFlush(0);
+    } else if (desktopAgentLifecycle === 'resting') {
+      desktopAgentPendingWakeReason = 'qq-attention';
+      saveDesktopAgentState();
+      resumeDesktopAgentRestForAttention({ delayMs: 0 });
+    } else {
+      scheduleDesktopAttentionFlush(0);
+    }
+  }
+
+  async function buildGroupWakeContext(key, mode, unreadCount, lastAiReplyAt) {
+    const modCfg = cfg.decision.modules.groupWake;
+    let messages = [];
+    try {
+      messages = await readQQHistory(key, modCfg.contextMessages, undefined, true);
+    } catch {
+      return { messages: [], images: [], lastAiReplyAgo: describeAge(lastAiReplyAt) };
+    }
+    const nowMs = Date.now();
+    const knownStickers = chatLearning
+      ? chatLearning.snapshot().stickers.filter((s) => s && s.status !== 'rejected' && (s.scope === key || s.scope === 'global'))
+      : [];
+    const stickerById = new Map(knownStickers.map((s) => [s.id, s]));
+    const stickerByHash = new Map(knownStickers.filter((s) => s.hash).map((s) => [s.hash, s]));
+    const ordered = [...messages].sort((a, b) => (a?.time || 0) - (b?.time || 0)).slice(-modCfg.contextMessages);
+    const enriched = ordered.map((m) => ({
+      ...m,
+      at: m.time ? localClock(m.time) : '',
+      ago: m.time ? describeAge(m.time, nowMs) : '',
+      stickerNotes: [],
+    }));
+    const imgCap = modCfg.maxImages;
+    const images = [];
+    const wantImages = modCfg.includeImages !== false && imgCap > 0 && !bot.closed;
+    const isIdleLoneCandidate = mode !== 'hot' && modCfg.ignoreIdleLoneSticker !== false && unreadCount <= 1;
+    if (wantImages && !isIdleLoneCandidate) {
+      for (let i = enriched.length - 1; i >= 0 && images.length < imgCap; i--) {
+        const msg = enriched[i];
+        if (!Array.isArray(msg.media) || !msg.media.length) continue;
+        for (const media of msg.media) {
+          if (images.length >= imgCap) break;
+          if (media.kind !== 'sticker' && media.kind !== 'image') continue;
+          try {
+            const fetched = await withTimeout(
+              fetchOneBotImage(media, { key, messageId: msg.messageId, quality: 'preview' }),
+              2000,
+              'decision-image',
+            );
+            if (!fetched?.buffer) continue;
+            const hash = crypto.createHash('sha256').update(fetched.buffer).digest('hex');
+            const learned = stickerByHash.get(hash) || stickerById.get(hash);
+            if (learned?.desc) msg.stickerNotes.push(learned.desc);
+            else if (media.summary) msg.stickerNotes.push(media.summary);
+            const norm = await normalizeImageForModel(fetched.buffer, fetched.mimeType, {
+              maxLongEdge: 512,
+              maxModelBytes: 256 * 1024,
+              gifFrames: 4,
+              gifTile: 200,
+              timeoutMs: 3000,
+              label: '唤醒判图',
+              ffmpegPath: modelMediaLimits.ffmpegPath,
+            });
+            if (norm.ok) {
+              images.push({
+                mimeType: norm.mimeType,
+                base64: norm.buffer.toString('base64'),
+                bytes: norm.buffer.length,
+                ...(msg.messageId != null ? { sourceMessageId: String(msg.messageId) } : {}),
+                ...(learned?.desc ? { note: learned.desc } : (media.summary ? { note: media.summary } : {})),
+              });
+            }
+          } catch {}
+        }
+      }
+    }
+    return {
+      messages: enriched,
+      images,
+      lastAiReplyAgo: describeAge(lastAiReplyAt, nowMs),
+    };
+  }
+
+  async function runGroupWakeDecisionGate(mode, candidates) {
+    groupWakeEvaluationInFlight = true;
+    const gen = desktopAttentionGeneration;
+    const epoch = desktopAgentLifecycleEpoch;
+    const abortedMidflight = () => !cfg.socialV2.enabled
+      || ['sleeping', 'stopped', 'recovering'].includes(desktopAgentLifecycle)
+      || desktopAgentTurnActive || desktopAgentResetting || !dshReady
+      || gen !== desktopAttentionGeneration || epoch !== desktopAgentLifecycleEpoch;
+
+    const prepared = [];
+    const startNow = Date.now();
+    if (mode === 'hot') {
+      for (const entry of candidates) {
+        hotGroupPending.delete(entry.key);
+        const st = socialV2.conversations.get(entry.key);
+        prepared.push({
+          key: entry.key,
+          id: entry.id,
+          reason: 'groupFollowup',
+          sender: entry.sender,
+          senderId: entry.senderId,
+          messageId: entry.messageId,
+          unreadCount: entry.count,
+          firstAt: entry.firstAt,
+          lastAt: entry.lastAt,
+          lastAiReplyAt: st?.lastAiReplyAt || 0,
+          rawHotEntry: entry,
+        });
+      }
+    } else {
+      for (const [key, st] of candidates) {
+        const [, id] = key.split(':');
+        const meta = st.coldLastMessage;
+        const prevTriggeredAt = st.coldLastTriggeredAt || 0;
+        const prevPendingSince = st.coldPendingSince || 0;
+        st.coldLastTriggeredAt = startNow;
+        st.coldPendingSince = 0;
+        st.coldLastMessage = null;
+        prepared.push({
+          key,
+          id,
+          reason: 'groupActivity',
+          sender: meta?.sender || '',
+          senderId: meta?.senderId || '',
+          messageId: meta?.messageId || null,
+          unreadCount: meta?.count || st.unreadMessageCount,
+          firstAt: startNow,
+          lastAt: meta?.lastAt || startNow,
+          lastAiReplyAt: st.lastAiReplyAt || 0,
+          st,
+          meta,
+          prevTriggeredAt,
+          prevPendingSince,
+        });
+      }
+    }
+
+    let queuedAny = false;
+    try {
+      for (const item of prepared) {
+        if (abortedMidflight()) {
+          if (gen === desktopAttentionGeneration && epoch === desktopAgentLifecycleEpoch) {
+            if (mode === 'hot') {
+              if (!hotGroupPending.has(item.key)) hotGroupPending.set(item.key, item.rawHotEntry);
+            } else if (!item.st.coldPendingSince) {
+              item.st.coldLastTriggeredAt = item.prevTriggeredAt;
+              item.st.coldPendingSince = item.prevPendingSince;
+              item.st.coldLastMessage = item.meta;
+            }
+          }
+          continue;
+        }
+        const ctx = await buildGroupWakeContext(item.key, mode, item.unreadCount, item.lastAiReplyAt);
+        if (abortedMidflight()) {
+          if (gen === desktopAttentionGeneration && epoch === desktopAgentLifecycleEpoch) {
+            if (mode === 'hot' && !hotGroupPending.has(item.key)) hotGroupPending.set(item.key, item.rawHotEntry);
+            else if (mode === 'cold' && !item.st.coldPendingSince) {
+              item.st.coldLastTriggeredAt = item.prevTriggeredAt;
+              item.st.coldPendingSince = item.prevPendingSince;
+              item.st.coldLastMessage = item.meta;
+            }
+          }
+          continue;
+        }
+        const evalRes = await decisionService.evaluateGroupWake({
+          scopeKey: item.key,
+          mode,
+          unreadCount: item.unreadCount,
+          triggerMessageId: item.messageId || null,
+          messages: ctx.messages,
+          images: ctx.images,
+          lastAiReplyAgo: ctx.lastAiReplyAgo,
+          signal: decisionShutdown.signal,
+        });
+        if (abortedMidflight()) break;
+
+        const deferToken = `${mode}:${item.key}:${String(item.messageId || item.unreadCount)}`;
+        if (evalRes?.shouldSuppress) {
+          decisionService.recordGroupWakeSuppressedOutcome(evalRes);
+          log(`[decision] ${mode === 'hot' ? '热群' : '冷群'}读空气抑制提醒 ${item.key}（${evalRes.action}, conf=${evalRes.confidence.toFixed(2)}）`);
+          continue;
+        }
+        if (evalRes?.shouldDefer && !deferredGroupWakeKeys.has(deferToken)) {
+          if (deferredGroupWakeKeys.size > 500) deferredGroupWakeKeys.clear();
+          deferredGroupWakeKeys.add(deferToken);
+          const nowMs = Date.now();
+          if (mode === 'hot') {
+            hotGroupPending.set(item.key, { ...item.rawHotEntry, dueAt: nowMs + 15000 });
+          } else {
+            item.st.coldLastTriggeredAt = item.prevTriggeredAt;
+            item.st.coldPendingSince = nowMs;
+            item.st.coldLastMessage = item.meta;
+          }
+          continue;
+        }
+
+        desktopAttentionQueue.set(item.key, {
+          key: item.key,
+          kind: 'group',
+          id: item.id,
+          reason: item.reason,
+          sender: item.sender,
+          senderId: item.senderId,
+          messageId: item.messageId,
+          seq: null,
+          count: item.unreadCount,
+          firstAt: item.firstAt,
+          lastAt: item.lastAt,
+          reminder: false,
+        });
+        queuedAny = true;
+        if (evalRes?.evaluated || evalRes?.dryRunTrace) {
+          decisionService.recordGroupWakeDelivered(item.key, evalRes);
+        }
+      }
+      if (queuedAny && !abortedMidflight()) {
+        triggerQueuedGroupAttention();
+      }
+    } finally {
+      groupWakeEvaluationInFlight = false;
+      scheduleGroupAttentionTimer();
+    }
+  }
+
   function processGroupAttentionDue() {
     if (!cfg.socialV2.enabled || ['sleeping', 'stopped', 'recovering'].includes(desktopAgentLifecycle)) return;
-    if (desktopAgentTurnActive || desktopAttentionQueue.size > 0 || desktopAgentPendingWakeReason) return;
+    if (desktopAgentTurnActive || desktopAttentionQueue.size > 0 || desktopAgentPendingWakeReason || groupWakeEvaluationInFlight) return;
     if (!dshReady || desktopAgentResetting) {
       scheduleGroupAttentionTimer();
       return;
@@ -8541,6 +9045,9 @@ async function main() {
     const earliestAllowedAt = desktopAgentLastTurnEndedAt > 0
       ? desktopAgentLastTurnEndedAt + DESKTOP_ATTENTION_POST_REST_SETTLE_MS
       : 0;
+    const wakeCfg = cfg.decision?.enabled && cfg.decision?.modules?.groupWake?.enabled
+      ? cfg.decision.modules.groupWake
+      : null;
 
     // P2: Hot groups take strict priority over P3 cold groups.
     const readyHot = [];
@@ -8556,6 +9063,10 @@ async function main() {
       }
     }
     if (readyHot.length > 0) {
+      if (wakeCfg) {
+        void runGroupWakeDecisionGate('hot', readyHot);
+        return;
+      }
       for (const entry of readyHot) {
         hotGroupPending.delete(entry.key);
         desktopAttentionQueue.set(entry.key, {
@@ -8573,18 +9084,7 @@ async function main() {
           reminder: false,
         });
       }
-      if (desktopAgentLifecycle === 'idle') {
-        desktopAgentLifecycle = 'active';
-        desktopAgentPendingWakeReason = 'qq-attention';
-        saveDesktopAgentState();
-        scheduleDesktopAttentionFlush(0);
-      } else if (desktopAgentLifecycle === 'resting') {
-        desktopAgentPendingWakeReason = 'qq-attention';
-        saveDesktopAgentState();
-        resumeDesktopAgentRestForAttention({ delayMs: 0 });
-      } else {
-        scheduleDesktopAttentionFlush(0);
-      }
+      triggerQueuedGroupAttention();
       return;
     }
 
@@ -8605,7 +9105,12 @@ async function main() {
       }
       if (readyCold.length > 0) {
         readyCold.sort((a, b) => (b[1].lastIncomingAt || 0) - (a[1].lastIncomingAt || 0));
-        for (const [key, st] of readyCold.slice(0, 4)) {
+        const selectedCold = readyCold.slice(0, 4);
+        if (wakeCfg) {
+          void runGroupWakeDecisionGate('cold', selectedCold);
+          return;
+        }
+        for (const [key, st] of selectedCold) {
           const [, id] = key.split(':');
           const meta = st.coldLastMessage;
           st.coldLastTriggeredAt = now;
@@ -8626,18 +9131,7 @@ async function main() {
             reminder: false,
           });
         }
-        if (desktopAgentLifecycle === 'idle') {
-          desktopAgentLifecycle = 'active';
-          desktopAgentPendingWakeReason = 'qq-attention';
-          saveDesktopAgentState();
-          scheduleDesktopAttentionFlush(0);
-        } else if (desktopAgentLifecycle === 'resting') {
-          desktopAgentPendingWakeReason = 'qq-attention';
-          saveDesktopAgentState();
-          resumeDesktopAgentRestForAttention({ delayMs: 0 });
-        } else {
-          scheduleDesktopAttentionFlush(0);
-        }
+        triggerQueuedGroupAttention();
         return;
       }
     }
@@ -8648,6 +9142,7 @@ async function main() {
   function clearQueuedQQAttention({ keepNativeReminders = false } = {}) {
     if (!keepNativeReminders) expireNativeReminders();
     desktopAttentionGeneration += 1;
+    deferredGroupWakeKeys.clear();
     desktopAttentionQueue.clear();
     desktopAttentionUnresolved.clear();
     clearGroupAttentionState({ clearHotWindows: !keepNativeReminders });
@@ -10153,7 +10648,7 @@ async function main() {
     st.lastAiReplyAt = now;
     st.lastActionAt = now;
     saveSocialV2State(key);
-    markConversationActiveAfterSend(key, now);
+    markConversationActiveAfterSend(key, now, { kind: 'text', texts: messages });
   }
 
   function readFeedbackEntries() {
@@ -10775,7 +11270,9 @@ async function main() {
               const lastStart = desktopAgentLastTurnBoundary;
               if (lastStart?.type === 'turn/start' && boundary?.event.type === 'turn/end'
                 && boundary.event.data?.turn === lastStart.data?.turn) {
-                finishConversationVisits(boundary.event.data?.reason?.kind === 'completed');
+                const snapCompleted = boundary.event.data?.reason?.kind === 'completed';
+                finishConversationVisits(snapCompleted);
+                decisionService.finishGroupWakeTurn({ turnReason: boundary.event.data?.reason?.kind || 'ended' });
               }
               // A follow stream can reconnect independently of HTTP. Use its
               // snapshot boundary for rest: a later running turn may be a new
@@ -10934,6 +11431,7 @@ async function main() {
             if (event?.type === 'turn/end') {
               const turnCompleted = event.data?.reason?.kind === 'completed';
               finishConversationVisits(turnCompleted);
+              decisionService.finishGroupWakeTurn({ turnReason: event.data?.reason?.kind || 'ended' });
               desktopAgentLastTurnBoundary = event;
               desktopAgentTurnActive = false;
               desktopAgentLastTurnEndedAt = Date.now();
@@ -11083,6 +11581,8 @@ async function main() {
   }, 30000);
   learningTimer.unref?.();
   shutdownChatLearning = async () => {
+    decisionShutdown.abort();
+    decisionService.flushMetricsSync({ finalizePending: true });
     clearInterval(curatorTimer);
     curatorShutdown.abort();
     clearInterval(learningTimer);

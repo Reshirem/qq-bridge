@@ -32,19 +32,19 @@ QQ 消息 ──► Windows 桌面 QQ 本地通道 ──元数据提醒──�
   - **令牌与花费看板**按主会话、记忆整理、旧记忆回顾和后台学习汇总模型用量，支持查看逐轮明细和消耗走势。通过 models.dev 更新价格，已入账费用随调用保存。旧账本金额保留原币种。详见[令牌与花费](docs/guides/TOKEN_USAGE_CONSOLE.md)。
   - **人格（角色扮演）管理**：列表点选即可载入查看/编辑提示词，支持新建、保存修改、改名（自动重命名文件）、另存为副本、删除；当前卡完整加入 DSH persona 固定前缀，列表和编辑区显示字符数与 token 粗估，超过建议的 6000 字符时只提醒、不截断。切换、编辑、清除、改名或删除后，会在下一次模型请求组装提示词时更新。
   - **全局数字角色提示词**：WebUI 按模块编辑 `desktop-agent` 固定前缀，可独立调整自主探索、有限休息、长期记忆等指引，也可逐个追加自定义模块，并预览组合后的完整前缀；保存会备份模块文件和 preset 并重新生成 DSH bundle patch。运行时提示模板仍可编辑 QQ 来源提醒、休息/恢复和长期记忆摘要；其中人格卡模板用于格式化 persona 固定前缀中的动态人格卡，保存后下一次模型请求生效。首次部署或修改固定前缀后仍需重启 DSH 并重建全局会话；普通切卡和编辑人格卡不需要重建。固定前缀中的人格卡会增加每次模型请求的上下文 token。
-  - **DSH 模型与思考强度**：控制台从 DSH 模型目录读取可用模型和对应思考档位；目录不可用或模型未列出时可手动填写 Provider / Model ID。保存后下一条消息生效，并会同步改变 DSH 全局默认
+  - **DSH 模型与思考强度 & 决策模型**：控制台「主会话 → 模型设置」可选择全局 DSH 模型与思考档位（下一条消息生效）；「主会话 → 决策模型」可按需启用桥接侧轻量决策预筛（默认全部关闭且开启 `dryRun` 旁路对照，含固化 OpenCode Go/Console 预设、`roleProfile` 哈希自动提炼、群聊读空气、旧记忆粗筛与表情图预筛，严格故障放行且不改变主会话提示词隔离）。
   - **长期记忆**：namespace 有效且本机账本可读取时，可在“检索与记录”页按关键词、时间范围和来源进行 Gateway 检索，也可“浏览全部”分页查看本机账本中的活动原始记录；全量浏览不依赖 Gateway 可达性，是受控制台鉴权保护的 SQLite 只读查询。读取器随桥接自动运行，复用 `setup` 创建的 Python 3.12+ 虚拟环境，不需额外安装依赖或手动启动脚本；只配置其他 Gateway、但没有本机 `state/a-memorix/data/` 账本时，不能浏览全部。Gateway 检索、编辑和删除仍要求 A_Memorix 服务配置可用。纯关键词不选日期时走 `SEARCH`，关键词与日期同时给出时走 `HYBRID`，纯时间检索走 `TIME` 且至少需要一个日期边界。查看、编辑、删除均可从记录列表操作，修改采用新版本替代旧记录。“设置”页独立管理 Gateway、首次摘要和 Provider。新建或重建的 DSH 会话在首次任务前得到一次精简的自身经历摘要，QQ 来源记忆仍按需查询。全量列表只包含活动原始段落，不包含已删除项或关系、Episode、人物画像等派生管理视图。
-- **全局 QQ 自主策略**：无周期模型心跳，也不靠阻塞等待工具维持在线。回合正常结束未调 `agent_rest` 时，桥接自动进入默认 30 分钟自运转待机；角色也可按需调用可选工具 `agent_rest`（或同义 `qq_agent_rest`）自定义 1 分钟至 4 小时待机时长，到期后以「自由活动时间」唤醒。有效 QQ 事件（P1 强召唤、P2 热群跟进、P3 冷群低优余光）按优先级打断待机，其中 P2/P3 绝不中途 `steer` 打断活动回合。桥接运行期间，对应来信仍未读的 P1 提醒会在进入待机且回合彻底停稳 5 秒后检查一次，最多补发一次；异常回合处于指数退避时不补发。`qq_list_conversations` 附带热群标记 `hot: true` 并置顶排序；出站 `send-message` / `send-burst` 除敏感内容拦截与审计外，还会拦截 `\uFFFD` 乱码与明显 Markdown 语法（返回 `400` 打回重发）。QQ MCP 在每次桥接请求时自动附加 `state/desktop-agent.json` 中的桥接内部凭证与全局会话 ID，模型不用传令牌；项目工具守卫与桥接 API 均校验当前全局 `desktop-agent` 会话绑定，可访问账号内任意合法 QQ key，不依赖逐会话白名单。`agent_rest` 只结束当前模型回合，不限制休息或停止生命周期中的后续工具调用。
+- **全局 QQ 自主策略**：无周期模型心跳，也不靠阻塞等待工具维持在线。回合正常结束未调 `agent_rest` 时，桥接自动进入默认 30 分钟自运转待机；角色也可按需调用可选工具 `agent_rest`（或同义 `qq_agent_rest`）自定义 1 分钟至 4 小时待机时长，到期后以「自由活动时间」唤醒。有效 QQ 事件（P1 强召唤、P2 热群跟进、P3 冷群低优余光）按优先级打断待机，其中 P2/P3 绝不中途 `steer` 打断活动回合。桥接运行期间，对应来信仍未读的 P1 提醒会在进入待机且回合彻底停稳 5 秒后检查一次，最多补发一次；异常回合处于指数退避时不补发。`qq_list_conversations` 附带热群标记 `hot: true` 并置顶排序；出站 `send-message` / `send-burst` 除已知内部密钥/PEM 私钥外发检查与审计外（群聊允许 `atUserId="all"` 发送 `@全体成员`，私聊拒绝），还会拦截 `\uFFFD` 乱码与明显 Markdown 语法（返回 `400` 打回重发）。QQ MCP 在每次桥接请求时自动附加 `state/desktop-agent.json` 中的桥接内部凭证与全局会话 ID，模型不用传令牌；`qq-tool-restrict.mjs` 只把 `mcp__qq__*` 绑定到当前全局 `desktop-agent` 会话而不限制其他 DSH 与本机工具，桥接 API 可访问账号内任意合法 QQ key，不依赖逐会话白名单。`agent_rest` 只结束当前模型回合，不限制休息或停止生命周期中的后续工具调用。
 - **全局数字角色能力**：WebUI 和符合条件的 QQ 注意信号复用一个持久 `desktop-agent` DSH session。会话可按需使用 `dsh-computer-use-win` 和 `mcp__qq__*` QQ 工具。GUI 发送不经过桥接 API 内容检查和审计。
 - **交互增强**：
   - 全局数字角色通过 DSH 当前的用户交互流程与管理员沟通
   - DSH 自带的斜杠命令（如 `/model`）仍由 DSH 界面处理。桥接仅在已配置的 ownerQQ 私聊中识别纯文本 `/睡觉` 和 `/起床`：前者持久进入睡眠，取消当前与排队任务、清除已有提醒，并暂停 QQ 提醒与自动唤醒；后者结束睡眠并恢复一轮。WebUI「主会话」还可配置每日睡眠与起床闹钟（`desktopAgent.sleepSchedule`）。睡眠中的消息仍会缓冲，但不会积压提醒。WebUI 显示睡眠状态；重新启动桥接仍保持睡眠。其他 QQ 内容不解析为管理命令
   - 群聊中只有明确引用/回复到当前账号时才会触发群聊元数据唤醒（唤醒不代表必须发言）；角色按需读取历史、未读或单条详情时，引用/回复会解析为 `plain` 中的 `[引用 被引用人：原文]` 并附带结构化 `replyTo`（含精确 `messageId`、`sender`、`text`、`at`/`ago`、`hasMedia`、`forwardIds`），便于直接看图或定位原消息并避免把群友之间引用第三方的对话误当成指向自己
-  - **分级看图、表情与视频抽帧（含动图 GIF）**：普通消息和合并转发图片默认先返回归一化预览（长边 1280、1 MiB 以内，GIF 经 FFmpeg 抽帧拼图）及会话内有界 `imageRef`；需要辨认小字或核对细节时，角色可调用 `qq_get_image_detail` 按 `imageRef` 获取单张原图或按 `0..1` 归一化坐标裁剪局部（`crop`）。视频消息与转发内视频默认不自动预取，角色可按需调用 `qq_get_message_video`（或经 `qq_get_message_images` / `videoRef` 指定 `startSec`/`endSec`/`frames`）按需下载并通过 FFmpeg 自适应抽取多帧画面拼图（按时长 6–36 帧、最多 4 张 3×3 网格图、单张 ≤ 1 MiB、仅含画面不含音频；下载失败或超限时若有封面可退回封面并明确说明）。桌面 QQ 通道默认在收到新图片时后台预取补齐缓存（WebUI 可关闭），缺失时按需向 QQ 请求补取并校验原图 MD5，视频按账号缓存路径、对应文件名与体积上限核验；商城表情优先读取 QQ 预览缓存与原生发送资料，缺图时走 SSRF 防护的 CDN 回退（**IPv4 优先 + 逐地址故障切换**）。图片单条消息默认上限 8MB / 64MP / 5 张，视频单条下载上限 50MB（`socialV2.media`）
+  - **分级看图、表情与视频抽帧（含动图 GIF）**：普通消息和合并转发图片默认先返回归一化预览（长边 1280、1 MiB 以内，GIF 经 FFmpeg 抽帧拼图）及会话内有界 `imageRef`；需要辨认小字或核对细节时，角色可调用 `qq_get_image_detail` 按 `imageRef` 获取单张原图或按 `0..1` 归一化坐标裁剪局部（`crop`）。视频消息与转发内视频默认不自动预取，角色可按需调用 `qq_get_message_video`（或经 `qq_get_message_images` / `videoRef` 指定 `startSec`/`endSec`/`frames`）按需下载并通过 FFmpeg 自适应抽取多帧画面拼图（按时长 6–36 帧、最多 4 张 3×3 网格图、单张 ≤ 1 MiB、仅含画面不含音频；下载失败或超限时若有封面可退回封面并明确说明）。桌面 QQ 通道默认在收到新图片时后台预取补齐缓存（WebUI 可关闭），缺失时按需向 QQ 请求补取并校验原图 MD5，视频按账号缓存路径、对应文件名与体积上限核验；商城表情优先读取 QQ 预览缓存与原生发送资料，缺图时走经 `safeFetchBuffer` 校验的 CDN 回退（**IPv4 优先 + 逐地址故障切换**）。图片单条消息默认上限 8MB / 64MP / 5 张，视频单条下载上限 50MB（`socialV2.media`）
   - MCP 发送工具支持可选 `replyToMessageId`，并提供专用 `qq_reply` 工具：AI 可以先用 `qq_get_conversation_history` 拿到真实消息定位，再引用/回复某条消息
   - `qq_send_message` 可用字符串发送一条，或用数组分开发送多条；多条发送时，数组中的某一项可写成 `{text, replyToMessageId}`，由数字角色选择哪条消息带引用，各条也可引用不同的消息。群聊单条发送仍可使用 `qq_reply`；统一发送的顶层 `replyToMessageId` 兼容旧写法，分多条时默认用于第一条。工具调用是唯一的 QQ 发送路径
 
-- **DSH 内置网页工具**：`@deepseek-ai/dsh-tool-web` 提供 `web_search`（搜索并返回来源）和 `web_fetch`（抓取指定网页正文），分别调用 DSH 当前选择的 `ctx.web` 搜索/抓取提供方。`desktop-agent` 预设沿用插件默认值，默认启用两项，DSH 会向模型加入相应用法提示，并标注网页内容为不可信数据。请在 DSH 的「插件 → 网页搜索」配置提供方和所需凭据；实际可用性取决于提供方状态。此配置与桥接的 `webSearch` / `web-search-safe` 能力分开；若 DSH 选择随附的 `http` 抓取提供方，它允许访问本机和内网地址，不受桥接 SSRF 防护约束。更新预设后重启 DSH，并在桥接 WebUI 的「主会话」重建全局会话。
+- **DSH 内置网页工具**：`@deepseek-ai/dsh-tool-web` 提供 `web_search`（搜索并返回来源）和 `web_fetch`（抓取指定网页正文），分别调用 DSH 当前选择的 `ctx.web` 搜索/抓取提供方。`desktop-agent` 预设沿用插件默认值，默认启用两项，DSH 会向模型加入相应用法提示，并标注网页内容为不可信数据。请在 DSH 的「插件 → 网页搜索」配置提供方和所需凭据；实际可用性取决于提供方状态。此配置与桥接的 `webSearch` / `web-search-safe` 能力分开；若 DSH 选择随附的 `http` 抓取提供方，它直接发起网络请求，不经过桥接 `safeFetchBuffer`。更新预设后重启 DSH，并在桥接 WebUI 的「主会话」重建全局会话。
 
 ## 前置条件
 
@@ -78,7 +78,7 @@ npm install
 | `socialV2.sticker` | `regularEnabled`（普通表情：聊天学习库与 QQ 账号收藏）和 `marketEnabled`（管理员收录的商城表情包）默认均开启，可在 WebUI「学习与素材」独立控制 |
 | `webSearch.provider` | 桥接内置搜索模块（`src/web-search.js`）后端：`auto`（默认，优先 DeepSeek、失败回退 Bing）/ `deepseek` / `bing`。注：全局 `desktop-agent` 会话现默认使用 DSH 内置 `@deepseek-ai/dsh-tool-web`（`web_search` / `web_fetch`，在 DSH「插件 → 网页搜索」配置），不再挂载旧版桥接搜索 MCP |
 | `webSearch.apiKeyEnv` / `apiKey` | 搜索凭据的环境变量名（默认 `DEEPSEEK_API_KEY`）/ 直接写死 key（不推荐）。都不设置时读 DSH 的 `$DSH_HOME/.credentials.yaml` 里同名 ref |
-| `webSearch.baseURL` / `model` / `maxUses` / `maxResults` | 搜索端点（默认 `https://api.deepseek.com/anthropic/v1`，必须 https 且解析到公网）、模型（默认 `deepseek-v4-flash`）、单次搜索最多用几次工具、返回条数上限 |
+| `webSearch.baseURL` / `model` / `maxUses` / `maxResults` | 搜索端点（默认 `https://api.deepseek.com/anthropic/v1`，支持 `http`/`https`，拒绝 URL 内嵌凭据）、模型（默认 `deepseek-v4-flash`）、单次搜索最多用几次工具、返回条数上限 |
 | `allow.private` / `allow.groups` | 控制台直接测试发送的目标白名单；全局数字角色会话的 QQ 工具不受其限制 |
 | `socialV2.attentionKeywords` | 可选关键词数组。匹配群聊正文时只给全局 agent 发元数据提醒，不把正文注入提示词；空数组关闭关键词提醒 |
 | `socialV2.reminders.unreadFollowup` | 默认 `true`。单独控制未读 P1 提醒的补提醒，在进入待机且回合停稳 5 秒后检查一次、每项最多补发一次；关闭后取消定时器与待发补提醒 |
@@ -91,6 +91,7 @@ npm install
 | `memoryCurator.enabled` | 默认 `true`。长期记忆启用且连接本机部署的 Gateway 后，独立后台 preset 自动回顾已存原文。控制台「长期记忆 → 整理任务 → 旧记忆回顾」显示依据、用量、暂停与撤销，无每日组数或 token 配额。详见[旧记忆回顾](docs/guides/MEMORY_ARCHITECTURE.md#旧记忆回顾)。 |
 | `memoryOrganizer` | 休息后每日独立长期记忆整理配置（`enabled` 默认 `true`、`timeZone` 默认 `Asia/Shanghai`、`cliPath` 可选 headless CLI 覆盖） |
 | `chatLearning` | 后台黑话与表情学习开关、来源范围及批次预算；默认启用，详见 [CHAT_LEARNING.md](docs/guides/CHAT_LEARNING.md) |
+| `decision.*` | 可选的桥接侧轻量决策预筛配置（默认 `enabled: false` 且各模块 `dryRun: true`）：含 `opencode-go` / `opencode-console` / `custom` 供应商、`usageGuard`、`breakers`（400/429 统一 `5` 次 `1` 小时切兜底）、`roleProfile`（`SHA-256` 无工具 HTTP 自动提炼唤醒画像，默认 `opencode-go/gemini-4-argon`、`maxChars: 800`）与 `modules.{groupWake,memoryCurator,stickerFilter}`；密钥优先经 WebUI 写入本机 `state/decision-secrets.json`，默认自动兼容查找 `OPENCODE_API_KEY` 与 DSH 中的 `OPENCODE_GO_API_KEY`，匿名统计存于 `state/decision-metrics.json`，`groupWake.dryRun: true` 完整旁路对照轨迹滚动存于 `state/decision-group-wake-dryrun.jsonl` |
 | `deny.*` | 控制台直接测试发送的目标拒绝名单；全局数字角色会话通过桌面 QQ 通道读写 QQ |
 
 > 测试发送名单在控制台“系统运维 → 诊断与维护 → 测试发送”中配置；`allowAllWhenEmpty` 只影响对应允许名单为空时是否放行。它们不限制全局 desktop-agent；数字角色可以访问账号中的群聊和私聊。`ownerQQ` 用于识别账号和验证睡眠命令，不限制工具访问范围。QQ MCP 自动附加桥接内部凭证，令牌不暴露给模型。
@@ -211,7 +212,7 @@ npm run self-test
 ```bash
 node --check src/bridge.js                           # 主程序语法门禁
 node scripts/build-agent-preset-patches.mjs --check  # preset 源与 bundle patch 一致性
-npm test                                             # 全量离线回归套件（50 个脚本）
+npm test                                             # 全量离线回归套件（53 个脚本）
 node scripts/privacy-scan.mjs --tracked-only         # 隐私与敏感信息扫描（防真凭据/本机路径入库）
 ```
 
@@ -234,6 +235,8 @@ qq-bridge/
     bridge.js           # 主程序（运行时组合与协调）
     native-qq.js        # 桌面 QQ 本地通道运行时
     autonomy-policy.js  # 纯唤醒策略
+    decision-client.js  # 决策模型 HTTPS/System One 客户端
+    decision-service.js # 统一熔断、画像提炼缓存与旁路编排
     dsh-client.js       # DSH API 客户端
     mcp-qq.js           # QQ 消息与媒体读写 MCP 工具
     mcp-memory-safe.js  # A_Memorix 长期记忆 MCP 工具

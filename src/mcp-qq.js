@@ -9,10 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-// 出站文本的敏感信息拦截**统一由桥接负责**（bridge.js 的 auditAndSend / 各发送端点的
-// SENSITIVE_RE 校验）：所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现一遍。
-// 这里 import 只用于「出站审计口径一致」的说明，不在 MCP 内做拦截——
-// 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
+// 出站文本的已知内部令牌/私钥与 Markdown/乱码拦截统一由桥接 API 负责：
+// 所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现或维护启发式拦截。
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
 
@@ -504,7 +502,7 @@ server.tool(
       })
     ])).min(1)]).describe('要发送的内容：纯文本字符串=1 个气泡；原生 JSON 数组=分多个气泡（每项一个独立气泡，请直接传 JSON 数组而非字符串化数组）。需要引用的数组项写为 {text, replyToMessageId}'),
     replyToMessageId: z.union([z.number(), z.string()]).optional().describe('可选的引用目标：id:<QQ消息ID> 或 seq:<本地序号>（带 @缓存标识时完整保留）。用于单条或多条的第一条；第一条自身指定引用时以其为准'),
-    atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中用于点名某个人；与引用二选一即可，不要滥用）')
+    atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号，或传 "all" 表示 @全体成员（群聊中可用；与引用二选一即可）')
   },
   async ({ key, messages, replyToMessageId, atUserId }) => {
     try {
@@ -977,7 +975,7 @@ if (cfg.socialV2?.tools?.sendSticker !== false) {
       key: z.string().describe('目标 QQ 会话 key，格式 group:群号 或 private:QQ号'),
       stickerId: z.string().describe('qq_list_stickers 返回的候选 id，原样传入'),
       replyToMessageId: z.union([z.number(), z.string()]).optional().describe('消息定位：id:<QQ消息ID> 或 seq:<本地序号>（带 @缓存标识时完整保留）；可选'),
-      atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中可选，私聊不可用）')
+      atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号，或传 "all" 表示 @全体成员（群聊中可选，私聊不可用）')
     },
     async ({ key, stickerId, replyToMessageId, atUserId }) => {
       try {

@@ -15,15 +15,16 @@
 //   3. DSH 的 `$DSH_HOME/.credentials.yaml` → `refs.<ref>`（DSH 的 Models 页写入的 key）
 // 都没有时：回退 Bing（`cn.bing.com` 的 RSS，失败再退回 HTML），保证"永远有一个能用的搜索"。
 //
-// 安全边界：
-// - API key 只发往**校验过**的 HTTPS 端点：必须是 https、必须解析到公网地址
-//   （防止把 key 发到 localhost/内网），且禁止跟随重定向（`redirect: error`）。
-// - key 永远不写日志、不进错误信息、不进返回结果。
+// 边界与稳健性：
+// - 只允许 http/https、禁止 URL 内嵌凭据、禁止跟随 3xx 重定向（防止把 key 带到别处）。
+// - key 永远不写日志、不进错误信息、不进返回结果；兼容 TUN Fake-IP 与自建/局域网代理网关。
 // - 响应体有大小上限；请求有总超时；查询词在 MCP 层已清洗。
-// - Bing 走 safe-fetch（SSRF 防护 + 多地址故障切换）。
+// - Bing 走 safe-fetch（多地址故障切换 + 体积与超时上限）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
+import http from 'node:http';
 import https from 'node:https';
 import { URL } from 'node:url';
 import YAML from 'js-yaml';
@@ -169,7 +170,7 @@ export function mapDeepSeekResponse(response, maxResults = 8) {
   return results;
 }
 
-/** 校验搜索端点：https + 公网地址。返回 { url, addresses }。 */
+/** 校验搜索端点：允许管理员配置的 http/https 地址，兼容 Fake-IP 与局域网网关。 */
 async function validateSearchEndpoint(baseURL) {
   let url;
   try {
@@ -177,15 +178,17 @@ async function validateSearchEndpoint(baseURL) {
   } catch {
     throw new Error('webSearch.baseURL 无效');
   }
-  if (url.protocol !== 'https:') throw new Error('webSearch.baseURL 必须是 https（API key 只能发给加密端点）');
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new Error('webSearch.baseURL 仅允许 http 或 https');
+  }
   if (url.username || url.password) throw new Error('webSearch.baseURL 不能包含凭据');
   const addresses = await resolveSafeAddresses(url.hostname);
   return { url, addresses };
 }
 
 /**
- * 向搜索端点 POST JSON（单个已校验地址）。
- * 不复用 safeFetch（它只做 GET）：这里需要 POST、禁止重定向，并把 key 只交给校验过的地址。
+ * 向搜索端点 POST JSON（单个已解析地址）。
+ * 不复用 safeFetch（它只做 GET）：这里需要 POST、禁止重定向，避免把 API key 转发给重定向目标。
  * 网络层失败（连接/超时/中断）由 postJson() 换地址重试；HTTP 状态是结果，不在这里重试。
  */
 function postJsonOnce(url, address, { headers, body, timeoutMs, maxBytes = MAX_RESPONSE_BYTES }) {
@@ -206,10 +209,12 @@ function postJsonOnce(url, address, { headers, body, timeoutMs, maxBytes = MAX_R
       req?.destroy(error);
       response?.destroy();
     }, timeoutMs);
+    const mod = url.protocol === 'https:' ? https : http;
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
     try {
-      req = https.request({
+      req = mod.request({
         hostname: address,
-        port: url.port || 443,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
         path: url.pathname + url.search,
         method: 'POST',
         headers: {
@@ -217,9 +222,8 @@ function postJsonOnce(url, address, { headers, body, timeoutMs, maxBytes = MAX_R
           host: url.host,
           'content-length': Buffer.byteLength(body)
         },
-        // 证书校验用真实域名（SNI/Host 与站点一致），连接目标才是固定 IP。
-        servername: url.hostname,
-        rejectUnauthorized: true,
+        servername: url.protocol === 'https:' && !net.isIP(hostname) ? hostname : undefined,
+        rejectUnauthorized: url.protocol === 'https:',
         timeout: timeoutMs
       }, (res) => {
         response = res;

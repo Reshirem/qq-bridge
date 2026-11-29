@@ -27,10 +27,11 @@
 | `qq-card.js` | QQ Ark/JSON 卡片消息的安全解析与单行摘要格式化 |
 | `qq-message-reference.js` / `qq-image-references.js` | QQ 消息定位（`id:` / `seq:本地序号@缓存标识`）解析，以及已读图片/视频的会话内有界 `imageRef`/`videoRef` 登记 |
 | `autonomy-policy.js` / `sleep-schedule.js` | 不依赖运行时状态的 QQ 注意信号分类规则，以及桥接本地时区的每日睡眠/起床闹钟计算 |
+| `decision-client.js` / `decision-service.js` | 桥接侧 OpenCode Go/Console 决策模型安全 HTTP 客户端、统一 400/429 熔断、角色唤醒画像自动提炼缓存，以及群聊读空气/旧记忆粗筛/表情预筛编排 |
 | `dsh-client.js` / `dsh-diagnostics.js` / `dsh-mcp-management.js` | DSH API/鉴权/事件流客户端、主会话工具错误/图片接纳/模型重试有界诊断，以及 DSH MCP manager 状态订阅、探测与定向重连 |
 | `background-sessions.js` | DSH Host 后台分组会话（长期记忆整理、后台学习、商城整包分析）创建、模型选择、持久事件读取与空闲归档 |
 | `mcp-qq.js` | `mcp__qq__*` QQ 消息、合并转发、分级看图、视频抽帧、表情、戳一戳、当前通道状态及主动休息工具 |
-| `mcp-web-search-safe.js` / `web-search.js` / `safe-fetch.js` | 桥接侧安全搜索、网页抓取和 SSRF/DNS rebinding 网络目标校验 |
+| `mcp-web-search-safe.js` / `web-search.js` / `safe-fetch.js` | 桥接侧有界搜索与网页抓取（协议/凭据、IPv4 优先故障切换、重定向与体积校验） |
 | `mcp-memory-safe.js` / `a-memorix-gateway.js` / `a-memorix-readonly.js` | A_Memorix Gateway 客户端、受全局 agent token 保护的 DSH 五个记忆工具，以及 WebUI 全量原始段落的本机 SQLite 只读适配器 |
 | `memory-curator.js` / `curator-tool-guard.mjs` / `dsh-headless.js` | 存量记忆分组、版本核验、可恢复写入与撤销，无工具回顾守卫，以及后台任务共享的 CLI 和模型选择 |
 | `memory-organizer.js` / `memory-organizer-tool-guard.mjs` | 休息后每日独立长期记忆整理队列、DSH 持久事件证据提取（含桌面工具结果压缩）与整理专用工具守卫 |
@@ -40,7 +41,7 @@
 | `chat-learning.js` / `learning-api.js` / `learning-sessions.js` | 后台黑话/表情学习队列、知识存储与淘汰规则、控制台管理路由及已登记学习会话归档清理 |
 | `learning-runner.js` / `learning-tool-guard.mjs` / `mcp-learning-images.js` | DSH 学习执行器（优先 Host `chat-learning` preset，回退隔离 headless）、只允许本批看图的工具守卫与图片 MCP |
 | `learning-assets.js` | 本地学习表情与收录商城表情的内容哈希寻址、realpath/SHA-256 读取校验与清理 |
-| `sensitive.js` / `md-to-plain.js` | 出站敏感内容判断与 Markdown 转 QQ 纯文本 |
+| `sensitive.js` / `md-to-plain.js` | 已知内部密钥与 PEM 私钥外发判断、脱敏及 Markdown 转 QQ 纯文本 |
 | `token-ledger.js` / `model-catalog.js` / `model-prices.js` | 主会话/记忆整理/后台学习分功能 SQLite 用量账本、models.dev 价格目录缓存与旧 JSONL 账本迁移 |
 | `preset-prompt.js` / `desktop-agent-prompt-templates.js` / `qq-model-view.js` | `desktop-agent` 模块化固定前缀读写、运行时提示模板默认值/旧模板升级，以及 QQ 消息的模型视图格式化 |
 | `self-test.js` | DSH 侧连通性探针（创建独立测试会话后归档） |

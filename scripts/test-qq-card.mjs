@@ -370,7 +370,7 @@ test('bridge integrates structured cards and SSRF-hardened cardCover retrieval a
   }, { enabled: true, slang: false, stickers: true, sources: [], maxImages: 2 });
   assert.equal(enqueued, false);
 
-  // 2. Real safeFetchBuffer (no globals override): verifies SSRF target http://127.0.0.1:9/secret.png is blocked cleanly
+  // 2. Real safeFetchBuffer (no globals override): unreachable port fails cleanly without crashing or exposing raw URL
   const hReal = await bridgeHarness({ config: { qqBackend: 'native' } });
   hReal.bot.account = '42';
   hReal.bot.health = { connected: true };
@@ -395,5 +395,5 @@ test('bridge integrates structured cards and SSRF-hardened cardCover retrieval a
   assert.equal(ssrfRes.status, 200);
   assert.equal(ssrfJson.images[0].kind, 'cardCover');
   assert.equal(ssrfJson.images[0].data, undefined);
-  assert.match(ssrfJson.images[0].text, /内网或本机受限地址/);
+  assert.match(ssrfJson.images[0].text, /封面下载失败/);
 });

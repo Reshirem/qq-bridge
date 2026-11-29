@@ -9,10 +9,6 @@ function normalizeBaseUrl(value) {
   const url = new URL(String(value || 'http://127.0.0.1:8080').trim());
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('A_Memorix 地址只允许 HTTP 或 HTTPS');
   if (url.username || url.password) throw new Error('A_Memorix 地址不能包含用户名或密码');
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
-    throw new Error('A_Memorix Gateway 必须监听本机回环地址');
-  }
   url.pathname = url.pathname.replace(/\/+$/, '');
   url.search = '';
   url.hash = '';

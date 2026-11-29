@@ -76,58 +76,14 @@ for (const p of ['desktop-agent']) {
   check(`patch ${p}: 守卫行用 Profile 目录可解析的裸说明符`, guardRow?.name === presetPatches.GUARD_SPECIFIER);
 }
 
-// 守卫脚本必须是 fail-closed 的：非法工具名要被拒绝，而不是放行（权威实现只有一份）。
+// 主会话工具完全放开，仅保留 mcp__qq__* 的全局 desktop-agent 会话绑定校验。
 const canonicalGuardPath = path.join(ROOT, 'plugins', 'qq-agent-presets', 'qq-tool-restrict.mjs');
 const guard = fs.readFileSync(canonicalGuardPath, 'utf8');
-// Check executable guard code without treating comments as policy rules.
-const guardCode = guard
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .split(/\r?\n/).map((l) => l.replace(/\/\/.*$/, '')).join('\n');
-check('守卫：非法工具名 fail-closed（不接受裸 return 放行）', !/typeof name !== 'string'[^\n]*\)\s*return\s*$/m.test(guardCode));
-check('守卫：允许由 DSH tool-web 配置控制注册的 web_search/web_fetch',
-  /SAFE_EXACT\s*=\s*new Set\(\[['"]web_search['"],\s*['"]web_fetch['"]\]\)/.test(guardCode)
-  && /SAFE_EXACT\.has\(name\)/.test(guardCode));
-// Tool families that must stay blocked:
-//   ① 全局层默认启用、desktop-agent 会继承的 MCP 资源工具
-//   ② 派生 agent / 执行外部代码
-//   ③ 插件装载权（= 任意代码执行）与无人值守的自我调度
-const REQUIRED_RESTRICTED_TOOL_NAMES = [
-  'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
-  'subagent_codex', 'subagent_claude_code',
-  'spawn_teammate', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update',
-  'plugin_manager',
-  'schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete',
-];
-const MORE_RESTRICTED_TOOL_NAMES = [
-  // dsh-base tools inherited at the global layer
-  'working_directory',
-  // dsh-tool-terminal：终端 = shell
-  'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
-  // dsh-tool-session-query：跨会话读事件正文
-  'session_search', 'session_trace', 'session_event_read', 'session_event_search', 'session_event_trace',
-  // 装载权 / 写盘起进程 / team 家族
-  'plugin_market', 'create_worktree', 'wait_agent',
-];
+check('主会话挂载插件只做 mcp__qq__* 会话绑定，不注册阻塞 guard',
+  guard.includes("ctx.on('tools/pre-execute'") && !guard.includes('ctx.tools.guard('));
 const guardMod = await import(pathToFileURL(canonicalGuardPath).href);
-const guardNames = new Set(guardMod.RESTRICTED_TOOL_NAMES ?? []);
-const optionalNames = new Set(guardMod.OPTIONAL_BUNDLE_TOOL_NAMES ?? []);
-const missingFromGuard = [...REQUIRED_RESTRICTED_TOOL_NAMES, ...MORE_RESTRICTED_TOOL_NAMES]
-  .filter((name) => !guardNames.has(name));
-check('守卫覆盖必须限制的工具', missingFromGuard.length === 0, missingFromGuard.join(', ') || `${guardNames.size} 个名字`);
-
-// 守卫名单里的每个名字都必须是 DSH 真实注册的工具：`tools.restrict()` 对未知名字会抛错，
-// 而守卫逐个 try/catch 只打日志 ⇒ 拼错的名字 = 静默 no-op。
-// 扫描器（scripts/scan-dsh-tool-names.mjs）与 test-preset-local-tools.mjs 共用
-// scripts/dsh-tool-names.mjs 这一份抽取实现，所以这里直接复用，不会出现两套口径。
-const { collectDshToolNames } = await import(pathToFileURL(path.join(ROOT, 'scripts/dsh-tool-names.mjs')).href);
-const scanned = collectDshToolNames();
-if (scanned.names.size === 0) {
-  skip('守卫名单与 DSH 真实工具名对账', '未扫到任何 DSH 包（DSH 未安装？）');
-} else {
-  const fabricated = [...guardNames]
-    .filter((n) => !n.startsWith('dev_') && !optionalNames.has(n) && !scanned.names.has(n));
-  check('守卫名单无拼错的假名（restrict 不会静默失效）', fabricated.length === 0, fabricated.join(', ') || `扫过 ${scanned.packages.length} 个包`);
-}
+check('RESTRICTED_TOOL_NAMES 为空（主会话不隐藏 DSH 工具）',
+  Array.isArray(guardMod.RESTRICTED_TOOL_NAMES) && guardMod.RESTRICTED_TOOL_NAMES.length === 0);
 
 const patch = fs.readFileSync(path.join(PROFILE_DIR, 'cordis.patch.yml'), 'utf8');
 const patchDoc = yaml.load(patch);

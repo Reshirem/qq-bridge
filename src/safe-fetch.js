@@ -1,10 +1,8 @@
-// 只读 HTTP(S) 安全抓取工具：供 qq-bridge / MCP 共用。
-// 设计目标与 mcp-web-search-safe 一致：
-// - 仅 http/https
-// - 禁止 localhost / .local / 私有 IP / 环回 / 链路本地 / CGNAT 等内网地址
-// - 域名先 DNS 解析并检查全部解析结果，避免 DNS rebinding
-// - 手动跟随重定向，每一跳重新校验
-// - 响应体限量读取，每次请求有包含响应体的总时限
+// 只读 HTTP(S) 抓取工具：供 qq-bridge 媒体封面/表情 CDN 下载与只读抓包共用。
+// - 仅允许 http/https，拒绝 URL 内嵌凭据
+// - 域名通过 DNS 解析后按 IPv4 优先尝试并自动故障切换（不封锁 Fake-IP / 局域网 / 回环）
+// - 手动跟随重定向（最多 5 跳），每跳重新校验协议与凭据并立即关闭重定向正文
+// - 响应体限量读取、图片魔数校验，每次请求有总时限
 import dns from 'node:dns';
 import net from 'node:net';
 import http from 'node:http';
@@ -132,17 +130,11 @@ function orderAddresses(addresses) {
   return ordered;
 }
 
-/** 解析主机名并校验**全部**解析结果，返回可尝试的地址列表（IPv4 优先）。 */
+/** 解析主机名并返回可尝试的地址列表（IPv4 优先；不封锁 Fake-IP / 局域网 / 回环）。 */
 export async function resolveSafeAddresses(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!h) throw new Error('主机名为空');
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
-    throw new Error('禁止访问内网/本机地址');
-  }
-  if (net.isIP(h)) {
-    if (isPrivateIp(h)) throw new Error('禁止访问内网/本机地址');
-    return [h];
-  }
+  if (net.isIP(h)) return [h];
   let addresses;
   try {
     addresses = await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 5000, `DNS 解析 ${h}`);
@@ -150,11 +142,6 @@ export async function resolveSafeAddresses(hostname) {
     throw new Error(`域名解析失败：${error?.message ?? error}`);
   }
   if (!addresses.length) throw new Error('域名没有解析结果');
-  for (const { address } of addresses) {
-    if (isPrivateIp(address)) {
-      throw new Error('域名解析到内网/本机地址，已阻止');
-    }
-  }
   const ordered = orderAddresses(addresses);
   return ordered.length ? ordered : [addresses[0].address];
 }

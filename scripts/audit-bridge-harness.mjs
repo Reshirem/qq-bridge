@@ -32,6 +32,7 @@ import * as learningRunner from '../src/learning-runner.js';
 import * as learningSessions from '../src/learning-sessions.js';
 import * as memoryCurator from '../src/memory-curator.js';
 import * as memoryOrganizer from '../src/memory-organizer.js';
+import * as decisionServiceModule from '../src/decision-service.js';
 import { createModelCatalog } from '../src/model-catalog.js';
 import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
@@ -227,7 +228,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
   return {
     closeUnreadStore: () => { dshMcp.close(); tokenLedger.close(); closeQQUnreadStore(); }, sendStickerV2, startConsoleServer, refreshBridgeSettings, api, bot,
     syncStickerLibrary, getStickerImageData, visibleStickers,
-    learningWorker, runVisualLearning, analyzeCuratorGroup, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, memoryOrganizerPatchText,
+    learningWorker, runVisualLearning, analyzeCuratorGroup, decisionService, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, memoryOrganizerPatchText,
     chunkMemoryOrganizerEvents,
     ensureDesktopAgentSession, recreateDesktopAgentSession, getSocialV2State, checkDsh,
     isDshReady() { return dshReady; },
@@ -302,7 +303,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
       close() {},
     }),
     openNativeReminders, NativeQQ: FakeBot, qqChannelConfig, ...markdown, ...qqCard, ...sensitive, ...autonomyPolicy, ...qqMessageReference, ...safeFetch, ...forward, ...sticker,
-    ...backgroundSessions, ...learningRunner, MARKET_PAGE_SIZE, ...chatLearning, ...learningAssets, ...learningApi, ...learningSessions, ...memoryOrganizer, ...memoryCurator,
+    ...backgroundSessions, ...learningRunner, MARKET_PAGE_SIZE, ...chatLearning, ...learningAssets, ...learningApi, ...learningSessions, ...memoryOrganizer, ...memoryCurator, ...decisionServiceModule,
     memoryOrganizerDesktopProvider: () => null, memoryOrganizerCliLaunch: () => ({command:'fixture-dsh',args:[],env:{},shell:false}), ...sleepSchedule, ...dshDiagnostics,
     createModelCatalog, ...modelPrices, ...tokenLedger, ...memorixGateway, createStickerMemory, createMarketPacks, localMarketPackIds, analyzeMarketPack, ...presetPrompt, ...desktopAgentPromptTemplates,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。

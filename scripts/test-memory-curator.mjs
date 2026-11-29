@@ -12,28 +12,35 @@ function row(id, source = 'group:10', origin = 'qq') {
   return {memoryId:id, content:'书架整理时先按主题分类，再按册数编号。' + id,
     metadata:{origin, sourceContext:source, evidenceReferences:[id]}, observedAt:'2026-11-20T00:00:00Z'};
 }
-function fixture(action = 'merge') {
-  const rows = [row('a'), row('b')];
-  const records = new Map(rows.map(r => [r.memoryId,r]));
-  const state = {version:1, entries:{}};
+function fixture(action = 'merge', origin = 'qq') {
+  const rows = [row('a', 'group:10', origin), row('b', 'group:10', origin)];
+  const records = new Map(rows.map(r => [r.memoryId, r]));
   const calls = [];
+  let seq = 0;
+  const state = { version: 1, entries: {} };
   const gateway = {
-    async read({memoryId,externalId}) {
+    async read({ memoryId, externalId }) {
       return memoryId ? records.get(memoryId) || null : [...records.values()].find(r => r.externalId === externalId) || null;
     },
     async save(input) {
       calls.push('save');
-      records.set('new', {...input, memoryId:'new'});
-      return {storedIds:['new'],skippedIds:[]};
+      const memoryId = input.externalId?.startsWith('qq-bridge:curator-restore:') ? `restored-${++seq}` : 'new';
+      records.set(memoryId, { ...input, memoryId });
+      return { storedIds: [memoryId], skippedIds: [] };
     },
-    async remove({memoryId}) { calls.push('remove'); return {deletedCount:Number(records.delete(memoryId))}; },
+    async remove({ memoryId }) { calls.push('remove'); return { deletedCount: Number(records.delete(memoryId)), deletedMemoryIds: [memoryId] }; },
   };
-  const deps = {state, persist(){}, gateway, list:async () => ({hits:[...records.values()]}),
-    analyze:async () => {
+  const deps = {
+    state,
+    persist() {},
+    gateway,
+    list: async () => ({ hits: [...records.values()] }),
+    analyze: async () => {
       calls.push('analyze');
-      return {text:JSON.stringify({action, members: action === 'keep' ? [] : [1,2], reason:'逐条核对', content:action === 'keep' ? '' : '核实后的书架分类步骤。'}), usage:{inputTokens:5,outputTokens:2}};
-    }};
-  return {records, rows, gateway, deps, state, calls};
+      return { text: JSON.stringify({ action, members: action === 'keep' ? [] : [1, 2], reason: '逐条核对', content: action === 'keep' ? '' : '核实后的书架分类步骤。' }), usage: { inputTokens: 5, outputTokens: 2 } };
+    },
+  };
+  return { records, rows, gateway, deps, state, calls };
 }
 test('candidates isolate sources and origins, exclude derived and superseded records, and track changed evidence', () => {
   const inputs = [row('a'), row('b'), row('other','group:11'), row('ambiguous','group:10 private:20'),
@@ -47,7 +54,7 @@ test('candidates isolate sources and origins, exclude derived and superseded rec
   inputs[0].metadata.participants=['甲'];
   assert.notEqual(curatorCandidates(inputs)[0].id,group.id);
 });
-test('pause survives recreation, completed groups are not repeated and undo only removes the owned derivative', async () => {
+test('pause survives recreation, merge prunes sources (2->1), and undo restores originals before removing derivative', async () => {
   const f = fixture();
   const w = createCurator(f.deps);
   w.pause(true);
@@ -55,6 +62,7 @@ test('pause survives recreation, completed groups are not repeated and undo only
   assert.deepEqual(f.calls,[]);
   w.pause(false);
   await w.run();
+  assert.deepEqual([...f.records.keys()], ['new']);
   assert.deepEqual(f.records.get('new').metadata.supersedes,['a','b']);
   assert.deepEqual(f.records.get('new').metadata.curatorSources,['a','b']);
   const restarted = createCurator(f.deps);
@@ -62,8 +70,9 @@ test('pause survives recreation, completed groups are not repeated and undo only
   const [{id}] = restarted.status().recent;
   await restarted.undo(id);
   await restarted.run();
-  assert.deepEqual(f.calls,['analyze','save','remove']);
-  assert.deepEqual([...f.records.keys()], ['a','b']);
+  assert.deepEqual(f.calls,['analyze','save','remove','remove','save','save','remove']);
+  assert.equal(f.records.has('new'), false);
+  assert.deepEqual([...f.records.values()].map(r => r.content).sort(), f.rows.map(r => r.content).sort());
   assert.equal(restarted.status().recent[0].status,'undone');
 });
 test('Host decisions use only final text even when reasoning contains a competing decision', async t => {
@@ -98,16 +107,18 @@ test('invalid answers finish the current attempt and remain eligible on the next
   assert.equal(worker.status().retryGroups,0);
   assert.equal(worker.status().reviewed,1);
 });
-test('lost write receipt recovers through external ID without repeating the model call or creating another output', async () => {
+test('lost write receipt recovers through external ID for timeline reduction without repeating save', async () => {
   const f = fixture('timeline');
   const save = f.gateway.save;
-  f.gateway.save = async input => { await save(input); throw Error('连接中断'); };
+  let thrown = false;
+  f.gateway.save = async input => { await save(input); if (!thrown) { thrown = true; throw Error('连接中断'); } return { storedIds: [], skippedIds: [] }; };
   await assert.rejects(createCurator(f.deps).run(),/连接中断/);
   assert.equal(Object.values(f.state.entries)[0].status,'pending');
   await createCurator(f.deps).run();
   assert.equal(Object.values(f.state.entries)[0].status,'applied');
-  assert.deepEqual(f.calls,['analyze','save']);
-  assert.equal(f.records.get('new').metadata.supersedes,undefined);
+  assert.deepEqual(f.calls,['analyze','save','remove','remove']);
+  assert.deepEqual([...f.records.keys()], ['new']);
+  assert.deepEqual(f.records.get('new').metadata.supersedes,['a','b']);
 });
 test('a source edit during inference invalidates the decision and a modified output is never removed', async () => {
   const f = fixture();
@@ -123,9 +134,82 @@ test('a source edit during inference invalidates the decision and a modified out
   const g = fixture();
   const w = createCurator(g.deps);
   await w.run();
+  assert.equal(g.records.size,1);
   g.records.get('new').content = '已被编辑';
   await assert.rejects(w.undo(w.status().recent[0].id), /已变化/);
-  assert.equal(g.records.size,3);
+  assert.equal(g.records.size,1);
+});
+test('insight also reduces 2->1 and restores on undo, mid-prune failure recovers, and pruneSuperseded cleans historical timeline & insight', async () => {
+  // 1. insight on assistant/ reduces 2->1, writes supersedes, and restores on undo.
+  const ins = fixture('insight', 'assistant');
+  const insWorker = createCurator(ins.deps);
+  await insWorker.run();
+  assert.deepEqual([...ins.records.keys()], ['new']);
+  assert.deepEqual(ins.records.get('new').metadata.supersedes, ['a', 'b']);
+  const [{ id: insId }] = insWorker.status().recent;
+  await insWorker.undo(insId);
+  assert.equal(ins.records.has('new'), false);
+  assert.deepEqual([...ins.records.values()].map(r => r.content).sort(), ins.rows.map(r => r.content).sort());
+
+  // 2. Crash mid-prune after removing 'a' resumes and removes only 'b' without double save.
+  const mid = fixture('merge');
+  let failSecondRemove = true;
+  const origRemove = mid.gateway.remove;
+  mid.gateway.remove = async (args) => {
+    if (args.memoryId === 'b' && failSecondRemove) { failSecondRemove = false; throw Error('临时删除失败'); }
+    return origRemove(args);
+  };
+  await assert.rejects(createCurator(mid.deps).run(), /临时删除失败/);
+  assert.equal(Object.values(mid.state.entries)[0].status, 'pending');
+  assert.deepEqual(Object.values(mid.state.entries)[0].removedSourceIds, ['a']);
+  assert.deepEqual([...mid.records.keys()], ['b', 'new']);
+  await createCurator(mid.deps).run();
+  assert.equal(Object.values(mid.state.entries)[0].status, 'applied');
+  assert.deepEqual([...mid.records.keys()], ['new']);
+  assert.equal(mid.calls.filter(c => c === 'save').length, 1);
+
+  // 3. pruneSuperseded removes legacy non-pruned merge/timeline/insight sources when replacement exists, skips if missing.
+  const histRows = [
+    row('h1'),
+    row('h2'),
+    { memoryId: 'rep1', content: '历史 timeline 合订本', metadata: { origin: 'qq', sourceContext: 'group:10', curatorDecision: 'e1', curatorAction: 'timeline', curatorSources: ['h1', 'h2'] } },
+    row('h3'),
+    row('h4'),
+    row('h5', 'self', 'assistant'),
+    row('h6', 'self', 'assistant'),
+    { memoryId: 'rep3', content: '历史 insight 经验', metadata: { origin: 'assistant', sourceContext: 'self', curatorDecision: 'e3', curatorAction: 'insight', curatorSources: ['h5', 'h6'] } },
+  ];
+  const histMap = new Map(histRows.map(r => [r.memoryId, r]));
+  const histState = {
+    version: 1,
+    entries: {
+      e1: { id: 'e1', action: 'timeline', status: 'applied', outputId: 'rep1', content: '历史 timeline 合订本', rows: [histRows[0], histRows[1]] },
+      e2: { id: 'e2', action: 'merge', status: 'applied', outputId: 'missing-rep', content: '已手动删掉的新记录', rows: [histRows[3], histRows[4]] },
+      e3: { id: 'e3', action: 'insight', status: 'applied', outputId: 'rep3', content: '历史 insight 经验', rows: [histRows[5], histRows[6]] },
+    },
+  };
+  const histWorker = createCurator({
+    state: histState,
+    persist() {},
+    gateway: {
+      async read({ memoryId }) { return histMap.get(memoryId) || null; },
+      async save() { throw Error('unexpected save'); },
+      async remove({ memoryId }) { return { deletedCount: Number(histMap.delete(memoryId)), deletedMemoryIds: [memoryId] }; },
+    },
+    list: async () => ({ hits: [...histMap.values()] }),
+    analyze: async () => { throw Error('unexpected analyze'); },
+  });
+  const res = await histWorker.pruneSuperseded();
+  assert.equal(res.candidates, 4);
+  assert.equal(res.removed, 4);
+  assert.equal(histMap.has('h1'), false);
+  assert.equal(histMap.has('h2'), false);
+  assert.equal(histMap.has('h5'), false);
+  assert.equal(histMap.has('h6'), false);
+  assert.equal(histMap.has('rep1'), true);
+  assert.equal(histMap.has('rep3'), true);
+  assert.equal(histMap.has('h3'), true, 'must keep originals when replacement record is missing');
+  assert.equal(histMap.has('h4'), true);
 });
 test('reader rejects repeated cursors and the curator preset has no tool capability on either runner', async () => {
   await assert.rejects(readCuratorInventory(async()=>({hits:[],nextCursor:'same'})), /游标重复/);
@@ -167,9 +251,13 @@ test('console controls persist pause and schedule an inventory read through the 
   const post = (action, more={}) => fetch(base+'/api/memory/curator',{method:'POST',headers:{...headers,...more},body:JSON.stringify({action})});
   assert.equal((await post('pause', {'x-console-token':'wrong'})).status,401);
   assert.equal((await post('pause', {'x-agent-call':'1'})).status,403);
+  assert.equal((await post('prune_superseded', {'x-agent-call':'1'})).status,403);
   assert.equal((await (await post('pause')).json()).curator.paused,true);
   const view = await (await fetch(base+'/api/memory/organizer',{headers})).json();
   assert.equal(view.organizer.curator.paused,true);
   assert.equal((await (await post('resume')).json()).curator.paused,false);
-  assert.equal(scans,1);
+  const prunedResp = await (await post('prune_superseded')).json();
+  assert.equal(prunedResp.ok,true);
+  assert.equal(prunedResp.pruned.removed,0);
+  assert.equal(scans,2);
 });

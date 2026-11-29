@@ -58,5 +58,5 @@ if (!onlyFlag) {
   }
 }
 
-console.log(`\n守卫名单 ${guarded.size} 个名字；其中悬空（假名）${fabricated.length} 个；候选里未覆盖的危险名 ${missing.length} 个。`);
-process.exitCode = (fabricated.length === 0 && missing.length === 0) ? 0 : 1;
+console.log(`\n当前主会话策略已放开全部 DSH 工具（守卫隐藏名单 ${guarded.size} 个；扫描到 DSH 工具 ${sorted.length} 个）。`);
+process.exitCode = fabricated.length === 0 ? 0 : 1;

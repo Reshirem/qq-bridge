@@ -1,15 +1,37 @@
-// 共享的敏感信息审计正则：桥接回复、MCP 发送、审批/提问文本等统一使用，避免两处维护不一致。
-// 拦截本机路径/凭据特征；凭据关键词需带赋值关系才判定，避免误伤正常聊天。
-// UNC 的主机/共享名之间只有一个反斜杠；JSON 键名可能带引号。
-// 这是内容审计的启发式规则，不能代替会话权限控制或对已知令牌的精确拦截。
-//
-// 两道内容闸门是**有意互补**的，不是重复实现：
-//   ① 这里（启发式）：抓"长得像路径 / 像凭据赋值"的文本，任何一条出站文本都能过；
-//   ② KNOWN_AGENT_TOKENS 精确名单（bridge.js）：抓**已知的**会话令牌原文，
-//      覆盖 sendQQMessage / redactKnownTokensOnly 这类刻意不跑 SENSITIVE_RE 的发送路径。
-// 为什么第二条不可省：32 位十六进制的裸会话令牌**不匹配**下面的正则（它既不是路径，
-// 也没有 token= 这种赋值形态），只有精确名单能拦住它。
-// 反过来，**不要**为了让这条正则"顺带"覆盖裸 32-hex 而往里加 [0-9a-f]{32}：
-// 表情 md5、图片 URL、消息里的十六进制串本身就是 32-hex，加进去会把正常的表情包与消息
-// 整条拦掉/打码（误伤面远大于收益）。要收紧令牌泄漏，请走精确名单那条路。
-export const SENSITIVE_RE = /((?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>|]+|\\\\[^\\\s"'<>|]+\\[^\s"'<>|]+|(?<![A-Za-z0-9])(?:\/home\/|\/Users\/|\/etc\/|\/var\/|\/root\/)[^\s"'<>|]*|(?:token|密码|密钥|口令|password|passwd|secret|api[_-]?key|authorization|bearer|access[_-]?key|credential)["']?(?:\s*(?:[:=：]|是|为)\s*["']?[^\s，。；、"']{3,}|\s+[A-Za-z0-9_\-./]{3,}))/i;
+// 出站与日志的已知秘密精确拦截：不再使用宽泛正则猜测聊天路径/自然语言词汇（如 "token limit"、"/etc/hosts"），
+// 仅保留 PEM 私钥头与运行期已知内部令牌/密钥的精确原文匹配，做到日常聊天零误伤。
+export const PRIVATE_KEY_HEADER_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+
+// 兼容旧导入名（audit-bridge-harness / 测试）。
+export const SENSITIVE_RE = PRIVATE_KEY_HEADER_RE;
+
+const MIN_SECRET_LENGTH = 12;
+
+export function containsKnownSecret(text, knownSecrets = []) {
+  const s = String(text ?? '');
+  if (!s) return false;
+  if (PRIVATE_KEY_HEADER_RE.test(s)) return true;
+  for (const secret of knownSecrets) {
+    if (typeof secret === 'string' && secret.length >= MIN_SECRET_LENGTH && s.includes(secret)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function redactKnownSecrets(text, knownSecrets = []) {
+  let s = String(text ?? '');
+  if (!s) return s;
+  if (PRIVATE_KEY_HEADER_RE.test(s)) {
+    s = s.replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+      '***'
+    );
+  }
+  for (const secret of knownSecrets) {
+    if (typeof secret === 'string' && secret.length >= MIN_SECRET_LENGTH && s.includes(secret)) {
+      s = s.split(secret).join('***');
+    }
+  }
+  return s;
+}

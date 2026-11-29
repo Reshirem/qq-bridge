@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { createTokenLedger } from '../src/token-ledger.js';
 import { composePresetPromptModules, normalizePresetPromptModules, PRESET_PROMPT_MODULE_DEFINITIONS } from '../src/preset-prompt.js';
 import { DESKTOP_AGENT_PROMPT_TEMPLATE_DEFAULTS, normalizeDesktopAgentPromptTemplates } from '../src/desktop-agent-prompt-templates.js';
+import { DECISION_PROVIDERS, DECISION_MODEL_CATALOG } from '../src/decision-client.js';
+import { normalizeDecisionConfig, validateDecisionSettingsInput } from '../src/decision-service.js';
 
 export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const timestamp = '2026-09-20T08:30:00.000Z';
@@ -133,6 +135,58 @@ export function makeFixtureState() {
       { time: timestamp, key: 'group:123456789', tool: 'qq_get_message_detail', type: 'result', ok: false, error: '消息定位已失效' },
     ],
     feedback: [{ time: timestamp, key: 'group:123456789', level: 'error', message: '离线演示错误。' }],
+    decision: {
+      config: normalizeDecisionConfig({ enabled: false }),
+      credentials: { apiKeyConfigured: true, apiKeySource: 'env', roleApiKeyConfigured: true, roleApiKeySource: 'env', roleMemoryLlmReady: true },
+      roleProfile: { activeRole: '小热狗', activeHash: 'abcd1234ef56', cached: true, profileText: '【身份与指代】离线演示唤醒画像。', profileChars: 17, distilledAt: Date.parse(timestamp), source: 'opencode-go' },
+      usageGuard: { supported: true, lastStatus: { rollingPercent: 12, weeklyPercent: 18, monthlyPercent: 20, maxPercent: 20, fetchedAt: Date.parse(timestamp) }, fetchedAt: Date.parse(timestamp) },
+      runtime: { quotaPaused: false, quotaRemainingMs: 0, quotaPauseReason: '', breakers: [] },
+      metrics: {
+        totalCalls: 14, fallbackCalls: 1, failOpenCount: 0, allowanceUsd: 0.0084,
+        groupWake: {
+          evaluated: 10, coldFastPathIgnored: 2, suppressed: 0, deferred: 0, woke: 10, wouldSuppressReplied: 0, wouldSuppressSilent: 4,
+          matrix: {
+            hot: { ignore: { replied: 0, silent: 1 }, defer: { replied: 0, silent: 0 }, wake: { replied: 3, silent: 1 } },
+            cold: { ignore: { replied: 0, silent: 3 }, defer: { replied: 0, silent: 0 }, wake: { replied: 2, silent: 0 } },
+          },
+        },
+        memoryCurator: {
+          evaluated: 4, skippedAssistant: 1, exactMatches: 4, totalKeep: 3, totalNonKeep: 1,
+          buckets: { '0.60': { keepPruned: 3, nonKeepPruned: 0 }, '0.70': { keepPruned: 2, nonKeepPruned: 0 }, '0.85': { keepPruned: 0, nonKeepPruned: 0 } },
+        },
+        stickerFilter: { evaluated: 2, rejected: 0, wouldReject: 1, rejectMatchedNotSticker: 1, rejectMissedRealSticker: 0, passWasSticker: 1, passNotSticker: 0 },
+        recentEvents: [{ at: Date.parse(timestamp), module: 'groupWake', mode: 'cold', result: 'ignore', confidence: 0.91, usedModel: 'gemini-decision-1', usedFallback: false, dryRun: true, outcome: 'shadow_ignore' }],
+      },
+      dryRunTraces: {
+        enabled: false,
+        count: 1,
+        maxLines: 500,
+        pendingCount: 0,
+        file: 'state/decision-group-wake-dryrun.jsonl',
+      },
+      catalog: { providers: Object.values(DECISION_PROVIDERS), models: DECISION_MODEL_CATALOG },
+    },
+    decisionDryRunTraces: [{
+      version: 1,
+      evaluationId: 'fixture-trace-1',
+      createdAt: Date.parse(timestamp),
+      deliveredAt: Date.parse(timestamp),
+      finishedAt: Date.parse(timestamp) + 2100,
+      groupKey: 'group:123456789',
+      mode: 'cold',
+      dryRun: true,
+      turnReason: 'completed',
+      context: {
+        unreadCount: 1,
+        roleName: '小热狗',
+        roleProfileHash: 'abcd1234ef56',
+        roleProfileText: '【身份与指代】离线演示唤醒画像。',
+        messages: [{ at: '08:30:00', ago: '10秒前', senderAlias: '群友1', senderId: '100001', text: '今天天气真不错' }],
+        images: [],
+      },
+      decision: { ok: true, usedModel: 'gemini-decision-1', latencyMs: 320, action: 'ignore', confidence: 0.91, relevance: 0.12, interestScore: 0.18, wouldSuppress: true },
+      groundTruth: { outcome: 'silent', didReadGroup: false, replyCount: 0, stickerCount: 0, replyLatencyMs: null, replyTexts: [], replyStickers: [] },
+    }],
   };
 }
 
@@ -217,6 +271,17 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           case '/api/memory/status': return json({ ok: true, memory: { ...state.memorySettings, serviceInstalled: true, gatewayReachable: true, configured: true } });
           case '/api/memory/settings': return json({ ok: true, settings: state.memorySettings });
           case '/api/memory/providers': return json({ ok: true, providers: state.memoryProviders });
+          case '/api/decision/status': return json({ ok: true, decision: state.decision });
+          case '/api/decision/traces': {
+            const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit')) || 50));
+            return json({
+              ok: true,
+              file: 'state/decision-group-wake-dryrun.jsonl',
+              total: state.decisionDryRunTraces.length,
+              maxLines: 500,
+              traces: state.decisionDryRunTraces.slice(-limit),
+            });
+          }
           case '/api/memory/organizer': return json({ ok: true, organizer: { enabled: true, memoryConfigured: true, dshReady: true,
             curator:state.curator, sessions: [state.organizerSource], sessionsByDay: {}, jobs: state.organizerJobs, timeZone: 'Asia/Shanghai' } });
           case '/api/learning/market-packs/image':
@@ -482,6 +547,7 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           }
           case '/api/memory/curator':
             if (body.action === 'undo') state.curator.recent.find(e => e.id === body.id).status = 'undone';
+            else if (body.action === 'prune_superseded') return json({ ok: true, pruned: { scanned: 3, candidates: 0, removed: 0, skipped: 0 }, curator: state.curator });
             else state.curator.paused = body.action === 'pause';
             return json({ok:true,curator:state.curator});
           case '/api/memory/organizer': {
@@ -530,6 +596,35 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           case '/api/restart': return json({ ok: true, message: '离线预览：已模拟重启，实际服务未改变。' });
           case '/api/tokens/prices/refresh': return json({ ok:true });
           case '/api/tokens/reset': usage.reset(); return json({ ok:true });
+          case '/api/decision/settings': {
+            let validated;
+            try {
+              validated = validateDecisionSettingsInput(body, state.decision.config);
+            } catch (error) {
+              return json({ ok: false, error: error?.message ?? '决策设置无效' }, 400);
+            }
+            state.decision.config = { ...validated.nextConfig, apiKey: undefined, roleProfile: { ...validated.nextConfig.roleProfile, apiKey: undefined } };
+            if (validated.mainSecretAction.action === 'clear') state.decision.credentials.apiKeyConfigured = false;
+            else if (validated.mainSecretAction.action === 'set') { state.decision.credentials.apiKeyConfigured = true; state.decision.credentials.apiKeySource = 'secrets'; }
+            if (validated.roleSecretAction.action === 'clear') state.decision.credentials.roleApiKeyConfigured = false;
+            else if (validated.roleSecretAction.action === 'set') { state.decision.credentials.roleApiKeyConfigured = true; state.decision.credentials.roleApiKeySource = 'secrets'; }
+            return json({ ok: true, decision: state.decision });
+          }
+          case '/api/decision/test':
+            return json({ ok: true, keySource: 'env', model: body.model || state.decision.config.modules.groupWake.model, latencyMs: 320, action: 'ignore', confidence: 0.96, allowanceUsd: 0.0002, usageGuard: state.decision.usageGuard.lastStatus });
+          case '/api/decision/role-profile/refresh':
+            state.decision.roleProfile.distilledAt = Date.now();
+            return json({ ok: true, roleProfile: state.decision.roleProfile });
+          case '/api/decision/breakers/reset':
+            state.decision.runtime = { quotaPaused: false, quotaRemainingMs: 0, quotaPauseReason: '', breakers: [] };
+            return json({ ok: true, decision: state.decision });
+          case '/api/decision/metrics/reset':
+            state.decision.metrics = { totalCalls: 0, fallbackCalls: 0, failOpenCount: 0, allowanceUsd: 0, groupWake: state.decision.metrics.groupWake, memoryCurator: state.decision.metrics.memoryCurator, stickerFilter: state.decision.metrics.stickerFilter, recentEvents: [] };
+            return json({ ok: true, decision: state.decision });
+          case '/api/decision/traces/clear':
+            state.decisionDryRunTraces = [];
+            state.decision.dryRunTraces.count = 0;
+            return json({ ok: true, cleared: true, decision: state.decision });
         }
       }
       unknownRequests.push({ method, path });

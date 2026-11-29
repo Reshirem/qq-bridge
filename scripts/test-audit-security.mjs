@@ -6,13 +6,16 @@ import http from 'node:http';
 import https from 'node:https';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { SENSITIVE_RE } from '../src/sensitive.js';
+import { SENSITIVE_RE, containsKnownSecret, redactKnownSecrets } from '../src/sensitive.js';
 
 const lookupCalls = [];
 const originalLookup = dns.promises.lookup;
 dns.promises.lookup = async (host) => {
   lookupCalls.push(host);
+  if (host === 'localhost') return [{ address: '127.0.0.1', family: 4 }];
   if (host === 'public.test') return [{ address: '93.184.216.34', family: 4 }];
+  if (host === 'fakeip.test') return [{ address: '198.18.14.181', family: 4 }];
+  if (host === 'lan.test') return [{ address: '192.168.1.25', family: 4 }];
   if (host === 'mixed.test') return [{ address: '93.184.216.34', family: 4 }, { address: '::1', family: 6 }];
   if (host === 'expanded.test') return [{ address: '0:0:0:0:0:ffff:7f00:1', family: 6 }];
   // 双栈主机：IPv6 在前（真实 DNS 的常见顺序），用于验证「IPv4 优先 + 失败切换」。
@@ -66,22 +69,35 @@ function mockTransport(t, scripts) {
   return { requests, responses };
 }
 
-test('sensitive audit catches UNC paths and quoted JSON credentials', () => {
+test('sensitive guard catches PEM private keys and exact known secrets without false positives on normal chat', () => {
+  const knownSecrets = ['agent-secret-token-64chars-fixture-0123456789abcdef', 'console-secret-token-fixture'];
   for (const value of [
-    String.raw`\\server\share\private.txt`,
+    '-----BEGIN PRIVATE KEY-----',
+    '-----BEGIN RSA PRIVATE KEY-----\nabc',
+    'token=agent-secret-token-64chars-fixture-0123456789abcdef',
+    'console-secret-token-fixture',
+  ]) assert.equal(containsKnownSecret(value, knownSecrets), true, value);
+  assert.equal(SENSITIVE_RE.test('-----BEGIN EC PRIVATE KEY-----'), true);
+  assert.match(redactKnownSecrets('leak: agent-secret-token-64chars-fixture-0123456789abcdef', knownSecrets), /leak: \*\*\*/);
+
+  for (const value of [
+    '你好，今天吃什么',
+    '如何设置密码？',
+    '密码 是 什么来着',
+    '这个模型 token limit 是多少',
+    '把 password manager 打开看看',
+    '这个游戏有个 secret room 和 secret ending',
+    'Linux 改一下 /etc/hosts 或看 /var/log/syslog',
+    'Steam 默认装在 C:\\Program Files (x86)\\Steam',
     String.raw`C:\Users\someone\config.json`,
-    '/root/.ssh/id_rsa',
-    '{"token":"fixture-only-token"}',
-    '{"accessToken": "fixture-only-token"}',
-    "{'password': 'fixture-password'}",
-    'api_key = fixture-api-value',
-  ]) assert.equal(SENSITIVE_RE.test(value), true, value);
-  for (const value of ['你好，今天吃什么', '如何设置密码？', 'token 的作用是什么？', '访问 https://example.com/guide']) {
+    '访问 https://example.com/guide',
+  ]) {
+    assert.equal(containsKnownSecret(value, knownSecrets), false, value);
     assert.equal(SENSITIVE_RE.test(value), false, value);
   }
 });
 
-test('IPv6 canonicalization cannot turn a private address into public', () => {
+test('IPv6 canonicalization utility still classifies private addresses accurately', () => {
   for (const value of [
     '0:0:0:0:0:0:0:1', '0:0:0:0:0:ffff:7f00:1',
     '::ffff:127.0.0.1', 'fd00::8.8.8.8', 'fe80::8.8.8.8',
@@ -92,14 +108,23 @@ test('IPv6 canonicalization cannot turn a private address into public', () => {
   }
 });
 
-test('URLs and every DNS result are validated before opening a connection', async (t) => {
+test('safeFetch validates protocol and embedded credentials while permitting Fake-IP, LAN and loopback hosts', async (t) => {
   const transport = mockTransport(t, []);
   for (const url of [
-    'file:///etc/passwd', 'http://user:pass@public.test/', 'http://127.1/',
-    'http://[::ffff:127.0.0.1]/', 'http://localhost./', 'http://host.local./',
-    'http://mixed.test/', 'http://expanded.test/',
+    'file:///etc/passwd', 'javascript:alert(1)', 'http://user:pass@public.test/',
   ]) await assert.rejects(validateFetchUrl(url));
   assert.equal(transport.requests.length, 0);
+
+  for (const url of [
+    'http://127.0.0.1:8080/health',
+    'http://localhost:3100/',
+    'https://fakeip.test/resource',
+    'http://lan.test:11434/api',
+    'http://198.18.14.181/test',
+  ]) {
+    const resolved = await validateFetchUrl(url);
+    assert.ok(resolved.addresses.length >= 1, url);
+  }
 });
 
 test('HTTP transport pins the validated IP and preserves Host and TLS SNI', async (t) => {
@@ -130,9 +155,9 @@ test('dual-stack hosts try IPv4 first and fail over to the next validated addres
   assert.equal(requests[1].options.servername, 'dual.test', '换地址不能改变 TLS SNI');
 });
 
-test('redirect bodies are closed immediately and internal redirects are rejected', async (t) => {
-  const { requests, responses } = mockTransport(t, [{ status: 302, headers: { location: 'http://127.0.0.1/' }, produce() {} }]);
-  await assert.rejects(safeFetch('http://93.184.216.34/'), /禁止/);
+test('redirect bodies are closed immediately and non-http redirects are rejected', async (t) => {
+  const { requests, responses } = mockTransport(t, [{ status: 302, headers: { location: 'file:///etc/passwd' }, produce() {} }]);
+  await assert.rejects(safeFetch('http://93.184.216.34/'), /仅允许 http\/https/);
   assert.equal(requests.length, 1);
   assert.equal(responses[0].destroyed, true);
 });

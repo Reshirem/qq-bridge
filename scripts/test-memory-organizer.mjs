@@ -461,7 +461,9 @@ test('unread and history can swap text renderings and add a date across midnight
   assert.equal(messages.length, 1);
   assert.equal(messages[0].message.at, '11-02 21:41');
   read('qq_get_conversation_history', { text: '另一条', plain: '[回复] 好', at: '11-03 21:41' });
-  assert.match(organizerTranscriptRecords(records).incompleteReasons[0], /at.*text/);
+  const conflicted = organizerTranscriptRecords(records);
+  assert.equal(conflicted.incomplete, false);
+  assert.match(conflicted.warnings[0], /at.*text/);
 });
 
 test('detail and history preserve both renderings of a quoted reply in either read order', () => {
@@ -491,7 +493,9 @@ test('detail and history preserve both renderings of a quoted reply in either re
     assert.deepEqual(new Set([messages[0].message.text, messages[0].message.plain]), new Set([body, quoted]));
   }
   for (const change of [{ text: '另一条' }, { plain: '[引用 乙：另一个约定]' + body }, { userId: '9' }]) {
-    assert.equal(transcript([d, h, [h[0], { ...history, ...change }]]).incomplete, true);
+    const conflicted = transcript([d, h, [h[0], { ...history, ...change }]]);
+    assert.equal(conflicted.incomplete, false);
+    assert.ok(conflicted.warnings.length >= 1);
   }
 });
 
@@ -549,27 +553,33 @@ test('notice placeholders do not hide real text, identity, time, media or trunca
       { message: original }, { message: { text: '[notice]' } },
       { message: { ...original, text: '[notice]', ...change } }
     ]));
-    assert.equal(result.incomplete, true, JSON.stringify(change));
-    assert.match(result.incompleteReasons[0], new RegExp(Object.keys(change)[0]));
+    assert.equal(result.incomplete, false, JSON.stringify(change));
+    assert.match(result.warnings[0], new RegExp(Object.keys(change)[0]));
   }
   const clipped = organizerTranscriptRecords(qqReadRecords([{ message: { text: '不完整', textTruncated: true } }]));
   assert.equal(clipped.events.find(event => event.kind === 'qq-message').message.text, undefined);
-  assert.equal(organizerTranscriptRecords(qqReadRecords([{ message: { text: '[notice][truncated]' } }])).incomplete, true);
+  const truncNotice = organizerTranscriptRecords(qqReadRecords([{ message: { text: '[notice][truncated]' } }]));
+  assert.equal(truncNotice.incomplete, false);
+  assert.ok(truncNotice.warnings.length >= 1);
+  assert.equal(truncNotice.events.find(event => event.kind === 'qq-message').message.text, undefined);
 });
 
 test('only exact notice placeholders are omitted from individual text renderings', () => {
   for (const text of ['文字 [notice]', '[notice] 后续文字', ' [notice]', '[NOTICE]', '[图片]', '[其它]']) {
     const result = organizerTranscriptRecords(qqReadRecords([{ message: { text } }]));
     assert.equal(result.events.find(event => event.kind === 'qq-message').message.text, text);
-    assert.equal(organizerTranscriptRecords(qqReadRecords([
+    const conflict = organizerTranscriptRecords(qqReadRecords([
       { message: { text } }, { message: { text: '不同正文' } }
-    ])).incomplete, true);
+    ]));
+    assert.equal(conflict.incomplete, false);
+    assert.ok(conflict.warnings.length >= 1);
   }
   const result = organizerTranscriptRecords(qqReadRecords([
     { message: { text: '[notice]', plain: '已见正文' } },
     { message: { plain: '另一份正文' } }
   ]));
-  assert.match(result.incompleteReasons[0], /plain/);
+  assert.equal(result.incomplete, false);
+  assert.match(result.warnings[0], /plain/);
 });
 
 test('quoted reply alignment uses the tool that first supplied a body after a notice', () => {
@@ -654,11 +664,16 @@ test('spilled accessibility trees and OCR evidence fit the organizer chunker', a
   } finally { await h.close(); }
 });
 
-test('external previews are sanitized and flagged while QQ, memory and replaced records stay strict', () => {
+test('external previews are sanitized and flagged while truncated/replaced records degrade gracefully', () => {
   const marker = '[truncated]';
   const spill = 'partial\n(Omitted 999 bytes. Full formatted result stored at: fixture)';
   for (const tool of ['mcp__qq__qq_get_conversation_history', 'mcp__qq-memory__memory_read', 'qq_agent_rest']) {
-    for (const text of [marker, spill]) assert.equal(organizerTranscriptRecords([toolResult(1, tool, text)]).incomplete, true);
+    for (const text of [marker, spill]) {
+      const res = organizerTranscriptRecords([toolResult(1, tool, text)]);
+      assert.equal(res.incomplete, false);
+      assert.ok(res.warnings.length >= 1);
+      assert.equal(res.events[0].resultTruncated, true);
+    }
     const raw = '资料'.repeat(10_000);
     assert.equal(organizerTranscriptRecords([toolResult(1, tool, raw)]).events[0].result, raw);
   }
@@ -672,8 +687,10 @@ test('external previews are sanitized and flagged while QQ, memory and replaced 
   assert.equal(events[1].result.truncated, true);
   assert.equal(events[1].result.preview.length, 4000);
   assert.doesNotMatch(events[1].result.preview, /fixture-secret/);
-  assert.equal(organizerTranscriptRecords(records, { compactDesktopToolResults: false }).incomplete, true);
-  assert.equal(organizerTranscriptRecords([{ ...records[0], surfaceOp: 'replace' }]).incomplete, true);
+  assert.equal(organizerTranscriptRecords(records, { compactDesktopToolResults: false }).incomplete, false);
+  const replaced = organizerTranscriptRecords([{ ...records[0], surfaceOp: 'replace' }]);
+  assert.equal(replaced.incomplete, false);
+  assert.ok(replaced.warnings.length >= 1);
 });
 
 test('existing chunk receipts retain evidence layout while unread jobs adopt version 6', () => {
@@ -691,13 +708,15 @@ test('existing chunk receipts retain evidence layout while unread jobs adopt ver
   const records = qqReadRecords([{ message: { text: '[notice]' } }]);
   for (const options of [{ legacyChunkLayout: true }, { omitNoticePlaceholders: false }]) {
     assert.equal(organizerTranscriptRecords(records, options).events.find(e => e.kind === 'qq-message').message.text, '[notice]');
-    assert.equal(organizerTranscriptRecords(qqReadRecords([
+    const diff = organizerTranscriptRecords(qqReadRecords([
       { message: { text: '原文' } }, { message: { text: '[notice]' } }
-    ]), options).incomplete, true);
+    ]), options);
+    assert.equal(diff.incomplete, false);
+    assert.ok(diff.warnings.length >= 1);
   }
 });
 
-test('version 6 upgrades card placeholders to decoded card summaries fail-closed', () => {
+test('version 6 upgrades card placeholders to decoded card summaries without deadlocking on conflicts', () => {
   const decoded = '[卡片：邀请加群｜邀请你加入群聊 — 测试群（群号 600010001）]';
   for (const placeholder of ['[card]', '[卡片]']) {
     for (const forward of [true, false]) {
@@ -709,13 +728,16 @@ test('version 6 upgrades card placeholders to decoded card summaries fail-closed
       const result = organizerTranscriptRecords(records);
       assert.equal(result.incomplete, false);
       assert.deepEqual(result.incompleteReasons, []);
+      assert.deepEqual(result.warnings, []);
       const messages = result.events.filter(event => event.kind === 'qq-message');
       assert.equal(messages.length, 1);
       assert.equal(messages[0].message.text, decoded);
       assert.equal(messages[0].bodySourceSeq, forward ? 3 : undefined);
       assert.deepEqual(records, before);
       for (const disabled of [{ upgradeCardPlaceholders: false }, { legacyChunkLayout: true }]) {
-        assert.equal(organizerTranscriptRecords(records, disabled).incomplete, true);
+        const res = organizerTranscriptRecords(records, disabled);
+        assert.equal(res.incomplete, false);
+        assert.ok(res.warnings.length >= 1);
       }
     }
   }
@@ -730,7 +752,7 @@ test('version 6 upgrades card placeholders to decoded card summaries fail-closed
     assert.equal(res.events.find(e => e.kind === 'qq-message').message.text, '[卡片]');
   }
 
-  // Non-card text, empty summary '[卡片：]', conflicting card summaries, and metadata conflicts still fail closed.
+  // Non-card text, empty summary '[卡片：]', conflicting card summaries, and metadata conflicts record warnings without deadlocking.
   const base = { text: '[card]', userId: '7', time: 100, at: '04:56', media: [{ kind: 'image' }] };
   for (const conflict of [
     [{ message: { text: '[card]' } }, { message: { text: '普通正文' } }],
@@ -740,7 +762,9 @@ test('version 6 upgrades card placeholders to decoded card summaries fail-closed
     [{ message: base }, { message: { ...base, text: decoded, time: 101 } }],
     [{ message: base }, { message: { ...base, text: decoded, media: [{ kind: 'video' }] } }]
   ]) {
-    assert.equal(organizerTranscriptRecords(qqReadRecords(conflict)).incomplete, true);
+    const res = organizerTranscriptRecords(qqReadRecords(conflict));
+    assert.equal(res.incomplete, false);
+    assert.ok(res.warnings.length >= 1);
   }
 });
 
@@ -820,7 +844,7 @@ test('version 5 recovers complete head and tail messages from DSH-spilled QQ his
     assert.ok(h.chunkMemoryOrganizerEvents(transcript.events).length >= 1);
   } finally { await h.close(); }
 
-  // Conflict against another read of the same recovered message still blocks.
+  // Conflict against another read records a warning instead of deadlocking.
   const conflicted = organizerTranscriptRecords([
     records[0], records[1],
     callRecord(7, 'mcp__qq__qq_get_message_detail', { key, messageId: 'id:9000' }),
@@ -828,14 +852,31 @@ test('version 5 recovers complete head and tail messages from DSH-spilled QQ his
       ok: true, key, info: { messageId: '9000', sender: '用户0', userId: '101', text: '被篡改的正文', at: '01:40' }
     }))
   ]);
-  assert.equal(conflicted.incomplete, true);
-  assert.match(conflicted.incompleteReasons[0], /text/);
+  assert.equal(conflicted.incomplete, false);
+  assert.match(conflicted.warnings[0], /text/);
 
-  // Legacy version 4 behavior keeps spilled QQ reads incomplete.
-  assert.equal(organizerTranscriptRecords([records[0], records[1]], { recoverSpilledQQReads: false }).incomplete, true);
+  // Legacy version 4 behavior degrades unrecovered spilled QQ reads to bounded tool-result with warning.
+  const legacy = organizerTranscriptRecords([records[0], records[1]], { recoverSpilledQQReads: false });
+  assert.equal(legacy.incomplete, false);
+  assert.ok(legacy.warnings.length >= 1);
+  assert.equal(legacy.events[1].resultTruncated, true);
 });
 
-test('spilled QQ recovery handles closed head, slang-boundary cuts, clean tail boundary, and fails closed on tampering', () => {
+test('qq_get_forward_msg without readThroughSeq flows cleanly without blocking organizer', () => {
+  const records = [
+    { seq: 1, type: 'tool/call', data: { name: 'mcp__qq__qq_get_forward_msg', callId: 'fwd-1', arguments: JSON.stringify({ key: 'group:123', id: 'native:5127' }) } },
+    { seq: 2, type: 'tool/result', surfaceOp: 'append', data: { message: { source: { callId: 'fwd-1', toolName: 'mcp__qq__qq_get_forward_msg' },
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, key: 'group:123', id: 'native:5127', messages: [{ sender: '群友A', text: '转发里的纯文本内容' }], nestedPreviews: [] }) }] } } }
+  ];
+  const res = organizerTranscriptRecords(records);
+  assert.equal(res.incomplete, false);
+  assert.deepEqual(res.warnings, []);
+  assert.equal(res.events.length, 2);
+  assert.equal(res.events[1].kind, 'tool-result');
+  assert.equal(res.events[1].result.messages[0].text, '转发里的纯文本内容');
+});
+
+test('spilled QQ recovery handles closed head, slang-boundary cuts, clean tail boundary, and degrades safely on anomalies', () => {
   const key = 'group:456';
   const call = (name, args = { key }) => ({ seq: 1, type: 'tool/call', data: { name, callId: 'c1', arguments: JSON.stringify(args) } });
   const res = (name, text, surfaceOp = 'append') => ({
@@ -883,17 +924,30 @@ test('spilled QQ recovery handles closed head, slang-boundary cuts, clean tail b
   assert.equal(cleanTail.incomplete, false);
   assert.deepEqual(cleanTail.events.filter(e => e.kind === 'qq-message').map(e => e.message.messageId), ['10', '12']);
 
-  // 4. Fail-closed negative cases.
+  // 4. Anomaly cases record warnings and keep truncated payloads out of recovered qq-message arrays.
   const validSpill = `${json.slice(0, json.indexOf('"第二条"'))}\n\n[...]\n\n${json.slice(thirdMsgStart)}${footer}`;
-  assert.equal(organizerTranscriptRecords([call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill, 'replace')]).incomplete, true);
-  assert.equal(organizerTranscriptRecords([call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill.replace('第一条', '[truncated]'))]).incomplete, true);
-  assert.equal(organizerTranscriptRecords([call('qq_get_conversation_history', { key: 'group:999' }), res('qq_get_conversation_history', validSpill)]).incomplete, true);
-  assert.equal(organizerTranscriptRecords([call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill.replace('"ok":true', '"ok":false'))]).incomplete, true);
-  assert.equal(organizerTranscriptRecords([call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill.replace('"readThroughSeq":77', '"other":1'))]).incomplete, true);
+  for (const anomaly of [
+    [call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill, 'replace')],
+    [call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill.replace('第一条', '[truncated]'))],
+    [call('qq_get_conversation_history', { key: 'group:999' }), res('qq_get_conversation_history', validSpill)],
+    [call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill.replace('"ok":true', '"ok":false'))],
+    [call('qq_get_conversation_history'), res('qq_get_conversation_history', validSpill.replace('"readThroughSeq":77', '"other":1'))],
+  ]) {
+    const out = organizerTranscriptRecords(anomaly);
+    assert.equal(out.incomplete, false);
+    assert.ok(out.warnings.length >= 1);
+    assert.equal(out.events.some(e => e.kind === 'qq-read'), false);
+  }
   const zeroCompleteSpill = `${json.slice(0, json.indexOf('"第一条"'))}\n\n[...]\n\n${json.slice(json.indexOf('],"slang"'))}${footer}`;
-  assert.equal(organizerTranscriptRecords([call('qq_get_conversation_history'), res('qq_get_conversation_history', zeroCompleteSpill)]).incomplete, true);
+  const zeroOut = organizerTranscriptRecords([call('qq_get_conversation_history'), res('qq_get_conversation_history', zeroCompleteSpill)]);
+  assert.equal(zeroOut.incomplete, false);
+  assert.ok(zeroOut.warnings.length >= 1);
+  assert.equal(zeroOut.events.some(e => e.kind === 'qq-read'), false);
   for (const blockedTool of ['mcp__qq__qq_get_message_detail', 'mcp__qq-memory__memory_read', 'qq_agent_rest']) {
-    assert.equal(organizerTranscriptRecords([call(blockedTool), res(blockedTool, validSpill)]).incomplete, true);
+    const out = organizerTranscriptRecords([call(blockedTool), res(blockedTool, validSpill)]);
+    assert.equal(out.incomplete, false);
+    assert.ok(out.warnings.length >= 1);
+    assert.equal(out.events.some(e => e.kind === 'qq-read'), false);
   }
 });
 

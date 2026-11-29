@@ -327,6 +327,10 @@ function visibleMessageContent(message) {
 }
 
 const QQ_TEXT_FIELDS = Object.freeze(['text', 'plain', 'tail']);
+const QQ_MESSAGE_STREAM_TOOLS = new Set([
+  'qq_get_unread_messages', 'qq_get_conversation_history', 'qq_get_my_recent_messages',
+  'qq_get_message_detail', 'qq_wait_for_messages',
+]);
 
 export function organizerEvidenceVersion(job) {
   // Once chunks can have receipts, their boundaries and external IDs are fixed.
@@ -691,7 +695,8 @@ function compactDesktopToolResult(value, sanitize) {
 
 /**
  * Build a model-facing evidence list from persisted, user-visible session events.
- * Calls are retained for context, but only successful tool results carry returned data.
+ * Calls are retained for context, and per-event anomalies degrade gracefully with warnings
+ * instead of deadlocking the daily organizer queue.
  */
 export function organizerTranscriptRecords(records, {
   sanitize = (value) => value, legacyChunkLayout = false, omitNoticePlaceholders = !legacyChunkLayout,
@@ -706,16 +711,14 @@ export function organizerTranscriptRecords(records, {
   const seenQQMessages = new Map();
   const pendingPartialQQReads = new Map();
   const events = [];
-  const incompleteReasons = new Set();
-  let incomplete = false;
-  const markIncomplete = (reason) => {
-    incomplete = true;
-    if (incompleteReasons.size < 20) incompleteReasons.add(reason);
+  const warnings = new Set();
+  const addWarning = (reason) => {
+    if (warnings.size < 30) warnings.add(reason);
   };
   for (const record of ordered) {
     const event = recordEvent(record);
     const seq = safeSeq(record?.seq ?? event?.seq);
-    if (seq === null) { markIncomplete('事件缺少有效序号'); continue; }
+    if (seq === null) { addWarning('事件缺少有效序号'); continue; }
     const type = String(event?.type ?? '');
     if (type === 'user/message' || type === 'assistant/message') {
       const message = event?.data?.message ?? event?.data;
@@ -760,8 +763,9 @@ export function organizerTranscriptRecords(records, {
         ? recoverSpilledQQMessageList(content[0], call?.args?.key)
         : null;
       const marked = containsTruncationMarker(result, compactDesktopToolResults);
-      if ((!external && marked && !recoveredSpilledQQ) || (event?.surfaceOp && event.surfaceOp !== 'append')) {
-        markIncomplete(`DSH 事件 ${seq} 的工具结果含截断标记或被替换`);
+      const replaced = Boolean(event?.surfaceOp && event.surfaceOp !== 'append');
+      if ((!external && marked && !recoveredSpilledQQ) || replaced) {
+        addWarning(`DSH 事件 ${seq} 的工具结果含截断标记或被替换`);
       }
       if (external) {
         const evidence = { seq, time: Number(event?.time) || undefined, kind: 'tool-result', name, ok, result };
@@ -785,7 +789,9 @@ export function organizerTranscriptRecords(records, {
         ? resultValue : null);
       const spilledQQ = Boolean(recoveredSpilledQQ);
       // Historical wait results remain evidence in transcripts created before the tool was retired.
-      if (ok && (toolLeaf.startsWith('qq_get_') || toolLeaf === 'qq_wait_for_messages') && resultObject) {
+      // Only session message-stream/detail tools participate in readThroughSeq tracking;
+      // tools like qq_get_forward_msg flow directly as ordinary tool-result evidence.
+      if (ok && QQ_MESSAGE_STREAM_TOOLS.has(toolLeaf) && resultObject) {
         const args = call?.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : {};
         const key = String(resultObject.key ?? args.key ?? '').trim();
         const bufferId = String(resultObject.bufferId ?? '').trim();
@@ -810,21 +816,21 @@ export function organizerTranscriptRecords(records, {
         events.push({
           seq, time: Number(event?.time) || undefined, kind: 'qq-read', tool: toolLeaf, key,
           bufferId, readThroughSeq, afterSeq, partial: resultObject.partial === true,
-          ...(spilledQQ ? { resultTruncated: true } : {}),
+          ...((spilledQQ || marked || replaced) ? { resultTruncated: true } : {}),
           messageCount: messages.length
         });
         if (hasMessageList && messages.length && readThroughSeq === null) {
-          markIncomplete(`DSH 事件 ${seq} 的 QQ 消息列表缺少 readThroughSeq`);
+          addWarning(`DSH 事件 ${seq} 的 QQ 消息列表缺少 readThroughSeq`);
         }
         const tracksAfterSeqWatermark = !spilledQQ && toolLeaf !== 'qq_get_conversation_history';
         if (hasMessageList && resultObject.partial === true) {
           if (!key || readThroughSeq === null) {
-            markIncomplete(`DSH 事件 ${seq} 的 partial QQ 读取缺少来源 key 或 readThroughSeq`);
+            addWarning(`DSH 事件 ${seq} 的 partial QQ 读取缺少来源 key 或 readThroughSeq`);
           }
           else if (tracksAfterSeqWatermark) {
             const pendingWatermark = pendingPartialQQReads.get(key);
             if (pendingWatermark !== undefined && afterSeq !== null && afterSeq !== pendingWatermark) {
-              markIncomplete(`DSH 事件 ${seq} 的 partial QQ 读取没有从前页水位 ${pendingWatermark} 接续`);
+              addWarning(`DSH 事件 ${seq} 的 partial QQ 读取没有从前页水位 ${pendingWatermark} 接续`);
             }
             pendingPartialQQReads.set(key, readThroughSeq);
           }
@@ -833,8 +839,12 @@ export function organizerTranscriptRecords(records, {
           pendingPartialQQReads.delete(key);
         }
         for (const qqMessage of messages) {
-          if (containsTruncationMarker(qqMessage)) markIncomplete(`DSH 事件 ${seq} 的 QQ 消息正文含截断标记`);
-          const compact = compactQQMessage(qqMessage, omitNoticePlaceholders);
+          const msgTruncated = containsTruncationMarker(qqMessage);
+          if (msgTruncated) addWarning(`DSH 事件 ${seq} 的 QQ 消息正文含截断标记`);
+          const compact = compactQQMessage(
+            msgTruncated && qqMessage && typeof qqMessage === 'object' ? { ...qqMessage, textTruncated: true } : qqMessage,
+            omitNoticePlaceholders
+          );
           const messageId = String(compact?.messageId ?? '').trim();
           const messageSeq = Number(compact?.seq);
           const identity = key && messageId ? `${key}\u0000${messageId}`
@@ -845,24 +855,24 @@ export function organizerTranscriptRecords(records, {
             const aligned = alignQQTextFields(previous.message, compact, previous.bodyTool, toolLeaf);
             const conflictingFields = conflictingQQMessageFields(previous.message, aligned, { upgradeCardPlaceholders });
             if (conflictingFields.length) {
-              markIncomplete(`DSH 事件 ${previous.event.seq} 和 ${seq} 中重复 QQ 消息字段不一致（${conflictingFields.join('、')}）`);
-            } else {
-              const upgradedFromNotice = omitNoticePlaceholders && !QQ_TEXT_FIELDS.some(field => previous.message[field] !== undefined)
-                && QQ_TEXT_FIELDS.some(field => aligned[field] !== undefined);
-              const upgradedFromCard = upgradeCardPlaceholders && QQ_TEXT_FIELDS.some(field =>
-                isGenericCardPlaceholder(previous.message[field]) && isDecodedCardSummary(aligned[field]));
-              if (upgradedFromNotice || upgradedFromCard) {
-                // The first read may have contained metadata or a placeholder only.
-                // Attribute the newly available body to the read that actually supplied it.
-                previous.bodyTool = toolLeaf;
-                previous.event.bodySourceSeq = seq;
-              }
-              // Detail and list tools expose different optional fields for the
-              // same message. Keep the richer union while checking only fields
-              // present in both results; sender is a display label, not identity.
-              previous.message = mergeQQMessageFields(previous.message, aligned, { upgradeCardPlaceholders });
-              previous.event.message = sanitize(previous.message);
+              addWarning(`DSH 事件 ${previous.event.seq} 和 ${seq} 中重复 QQ 消息字段不一致（${conflictingFields.join('、')}）`);
             }
+            const upgradedFromNotice = !conflictingFields.length && omitNoticePlaceholders
+              && !QQ_TEXT_FIELDS.some(field => previous.message[field] !== undefined)
+              && QQ_TEXT_FIELDS.some(field => aligned[field] !== undefined);
+            const upgradedFromCard = !conflictingFields.length && upgradeCardPlaceholders && QQ_TEXT_FIELDS.some(field =>
+              isGenericCardPlaceholder(previous.message[field]) && isDecodedCardSummary(aligned[field]));
+            if (upgradedFromNotice || upgradedFromCard) {
+              // The first read may have contained metadata or a placeholder only.
+              // Attribute the newly available body to the read that actually supplied it.
+              previous.bodyTool = toolLeaf;
+              previous.event.bodySourceSeq = seq;
+            }
+            // Detail and list tools expose different optional fields for the
+            // same message. Keep the richer union while checking only fields
+            // present in both results; sender is a display label, not identity.
+            previous.message = mergeQQMessageFields(previous.message, aligned, { upgradeCardPlaceholders });
+            previous.event.message = sanitize(previous.message);
             continue;
           }
           const qqEvent = {
@@ -874,8 +884,19 @@ export function organizerTranscriptRecords(records, {
         }
         continue;
       }
-      events.push({ seq, time: Number(event?.time) || undefined, kind: 'tool-result', name, ok, result });
+      const evidence = {
+        seq, time: Number(event?.time) || undefined, kind: 'tool-result', name, ok, result,
+        ...((marked || replaced) ? { resultTruncated: true } : {}),
+      };
+      if (marked && !recoveredSpilledQQ && typeof result === 'string' && DSH_SPILL_FOOTER.test(result)) {
+        evidence.result = { truncated: true, preview: result.slice(0, 1200) };
+      } else if (toolLeaf === 'qq_get_forward_msg' && Buffer.byteLength(JSON.stringify(evidence)) > 16_000) {
+        const preview = typeof evidence.result === 'string' ? evidence.result : JSON.stringify(evidence.result);
+        evidence.result = { truncated: true, preview: (preview ?? '').slice(0, 4000) };
+        evidence.resultTruncated = true;
+      }
+      events.push(evidence);
     }
   }
-  return { events, incomplete, incompleteReasons: [...incompleteReasons] };
+  return { events, incomplete: false, incompleteReasons: [], warnings: [...warnings] };
 }

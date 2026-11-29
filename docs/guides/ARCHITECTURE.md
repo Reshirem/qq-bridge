@@ -39,7 +39,7 @@
 
 桥接唯一运行在桌面 QQ 本地通道上（详见 [桌面 QQ 通道运行方式](NTQQ_ATTENTION.md)；原 SnowLuma / OneBot 支持已移除）：
 - **进程内消息与只读原库（`src/native-qq.js` + `src/native-reminders.js`）**：持有桌面 QQ 原生消息服务（Frida 命名管道）和账号对应的只读 SQLCipher 数据库连接（`scripts/ntqq_reader_service.py` + `ntqq_vfs.dll`），原生提醒库（`state/ntqq-reminders-<account>.sqlite`）按账号隔离保存待阅读提醒的位置与投递/确认水位，不复制聊天正文或好友历史。桌面 QQ 的[进程内诊断与发送测试工具](NTQQ_SEND.md)也可独立运行验证账号、收藏与收发回执。
-- **提醒分类与授权边界**：桥接在 `src/autonomy-policy.js` 中对来信做元数据分类，向全局会话提供统一的 `mcp__qq__*` 工具面（`src/mcp-qq.js`），并在 API 层强制执行全局凭证校验、敏感内容拦截与审计。全局数字角色可访问账号中的群聊和私聊，不按提醒来源限制会话；管理接口仅控制台可用，直接通过 QQ 桌面 GUI 发送不经过桥接 API 检查。
+- **提醒分类与授权边界**：桥接在 `src/autonomy-policy.js` 中对来信做元数据分类，向全局会话提供统一的 `mcp__qq__*` 工具面（`src/mcp-qq.js`），并在 API 层强制执行全局凭证校验、已知内部密钥/PEM 私钥外发检查与审计。全局数字角色可访问账号中的群聊和私聊，不按提醒来源限制会话；管理接口仅控制台可用，直接通过 QQ 桌面 GUI 发送不经过桥接 API 检查。
 
 ### 2. 三层注意信号（强召唤 / 热群跟进 / 冷群低优）与未读补提醒
 
@@ -47,10 +47,11 @@
 - **P2 热群跟进（`groupFollowup`）与 P3 冷群低优余光（`groupActivity`）**：
   - **独立热窗（P2）**：只要角色向某个群成功发出了文字（`send-message` / `send-burst`）或表情包（`send-sticker`），桥接即为该群独立开启/续期默认 4 分钟的自然超时热窗（纯内存，互不踢冷，发送私聊或其他群不清空原热群）。热窗内整群发送完成后的任意新消息（不按人拆分）在空闲时经 5 秒起、连发顺延 3 秒、封顶 10 秒的动态防抖后以纯元数据唤醒，**绝不中途 `steer` 打断活动回合**，也不进入 `unreadFollowup` 补提醒。
   - **冷群低优余光（P3）**：不在热窗内的群视为冷群（与消息条数或发言人数无关，本质为低优先级）。冷群出现新未读后先聚合 60 秒；仅在无活动回合、无待发 P1/P2、且当前无任意热群或近期私聊（3 分钟内）活跃，并且距上次查看/触发该冷群已满 20 分钟冷却时，才推送一条纯元数据低优提醒，同样绝不中途 `steer` 或触发补提醒。
+  - **可选桥接侧读空气预筛（`decision.modules.groupWake`）**：启用且经 WebUI 配置后，在 P2/P3 被动群聊提醒进入待投递队列前，由 `src/decision-service.js` 统一执行多模态轻量判别（不再区分冷/热两套参数，仅将角色近期发言距今时间与已学表情描述客观写入上下文，并保留角色近期未发言时的单条纯表情零费用快路径；全路径故障安全放行并支持 `dryRun` 旁路对照：除匿名统计 `state/decision-metrics.json` 外，开启 `dryRun: true` 时还在本地滚动记录 500 条经脱敏、不含原始图片 Base64 的决策输入与主回合读取/回复/沉默完整对照轨迹 `state/decision-group-wake-dryrun.jsonl`，P1 强召唤永不经过）。
   - **全局未读优先级**：`qq_list_conversations` 附带 `hot: true` 并将热群置顶排序；自由活动及非纯私聊唤醒入口附带一行极简元数据未读概况（热群标 `,热`），纯私聊唤醒不附冷群未读；单会话历史/发送接口不夹带其他群未读。
 - **独立开关、高频聚合与即时生效**：WebUI「QQ 消息 → 提醒与发送」中，提醒总开关（`socialV2.enabled`）、六类 P1 提醒、热群跟进（`groupFollowup`）、冷群低优余光（`groupActivity`）和未读补提醒（`unreadFollowup`）各用独立按钮，点击仅保存该项并立即生效；关键词列表另行保存。关闭分项时清理该类待发与内存挂起队列，并在原生提醒库确认已关闭 P1 类型的提醒位置。活动回合内对连续 P1 强召唤保持 30 秒投递冷却（`DESKTOP_ATTENTION_ACTIVE_COOLDOWN_MS`）在队列内合并后再通过 `steer` 送到当前回合下一步，回合 `turn/end` 停稳后等 5 秒落稳再唤醒；待机期间收到新 P1 提醒先经 5 秒窗口（`DESKTOP_ATTENTION_BATCH_MS`）合并突发来信，再提前唤醒。
 - **未读补提醒与历史提醒退役**：桥接运行期间，角色读到触发 P1 提醒的消息（或读过最新一页历史并正常结束回合/进入待机）时确认对应提醒；若它仍未被覆盖，在进入待机且 `turn/end` 确认旧回合停稳 **5 秒**（`DESKTOP_ATTENTION_REMINDER_CHECK_MS`）后检查一次，最多补发一次（指数退避恢复期间不补发）。已补发完毕的耗尽提醒（`stage >= 2`）以及超过 6 小时且未再被后续来信激活的首次提醒会在回合正常结束与桥接启动/绑定原生账号（`bindNativeReminders`）时自动退役清理。关闭 `unreadFollowup` 会清除补提醒定时器与排队补提醒，保留未读定位和新事件的首次提醒。
-- **出站校验打回**：`/api/socialV2/send-message` 与 `/api/socialV2/send-burst` 在执行敏感信息拦截的同时通过 `validateQQOutboundText` 校验乱码替换字符（`\uFFFD`）与明显 Markdown 排版语法（`[文字](链接)`、`**粗体**`、代码块），违规返回 `400` 明确提示打回给模型修正重发，不做静默改写。
+- **出站校验打回**：`/api/socialV2/send-message` 与 `/api/socialV2/send-burst` 在执行已知内部密钥/PEM 私钥外发检查的同时通过 `validateQQOutboundText` 校验乱码替换字符（`\uFFFD`）与明显 Markdown 排版语法（`[文字](链接)`、`**粗体**`、代码块），违规返回 `400` 明确提示打回给模型修正重发，不做静默改写；群聊允许 `atUserId="all"` 发送 `@全体成员`，私聊拒绝。
 
 ### 3. 未读计数、读取水位与消息定位（`id:` / `seq:`）
 
@@ -65,7 +66,7 @@
 - **主动发送（`qq_send_poke`）**：沿用 `qq_send_poke` → `/api/socialV2/send-poke`。桌面 QQ 通道把群聊/私聊戳一戳映射为 QQ 消息服务 `sendNudge(peer, targetUin, aioUin)`（群聊 peer 使用群号，私聊先解析 NT UID，两个 UIN 参数以十进制字符串传递）。发送前核验群成员或私聊目标一致性，成员查询及 UID 解析期间账号/凭证/连接切换会取消发送。仅 QQ 返回 `result: 0` 才确认原生调用成功，失败或超时不重发。主动发送与接收提醒开关独立。
 - **好友申请查看与同意/拒绝（`qq_list_friend_requests` / `qq_handle_friend_request`）**：通过 `GET /api/socialV2/friend-requests` 与 `POST /api/socialV2/friend-request/handle` 暴露给全局会话。在桌面 QQ 进程内注册 `BuddyService.addKernelBuddyListener`（监听 `onBuddyReqChange` 与 `onDoubtBuddyReqChange`，连接关闭时 `removeKernelBuddyListener`），支持 `get_friend_requests`（调用 `getBuddyReq` / `getDoubtBuddyReq` 拉取）及 `set_friend_add_request`（普通申请调用 `approvalFriendRequest`，疑问申请同意/拒绝分别调用 `approvalDoubtBuddyReq` / `delDoubtBuddyReq`，同意后按需调用 `setBuddyRemark` 并更新 `privateChatTypes` 缓存为正式好友）。
 - **邀请加群查看与同意/拒绝（`qq_list_group_invites` / `qq_handle_group_invite`）**：通过 `GET /api/socialV2/group-invites` 与 `POST /api/socialV2/group-invite/handle` 暴露给全局会话。在桌面 QQ 进程内注册 `GroupService.addKernelGroupListener`（监听 `onGroupSingleScreenNotifies` / `onGroupNotifiesUpdated`，连接关闭时移除），仅过滤 `type === 1`（`INVITED_BY_MEMBER`）待处理群邀请，支持 `get_group_invites`（同步 `fetchGroupNotify` + `getSingleScreenNotifies`，并合并读取只读原库 `group_invite_cards` 中的私聊 `qun.invite` 邀群卡片以及实时私聊捕获，按 `get_group_list` 过滤已加入群聊）与 `set_group_invite_request`（对 `native:` / `native-doubt:` / `native-card:` 调用 `operateSysNotify` 执行同意/拒绝；当同意 `native-card:` 触发本地通知缓存 `target_seq not found` 或同意操作返回 `already agree` 时，强刷 `get_group_list({ force: true })` 核验目标群确已在已加入群列表中才标记成功并附 `confirmedByGroupList: true`，未确认仍 fail-closed 报错）。
-- **Ark 卡片消息解码、结构化字段与按需封面查看（`src/qq-card.js`）**：原生历史读取器（`scripts/ntqq_history.py`、`scripts/ntqq_reader_service.py` 解析 protobuf `47901`）与实时探针（`arkElement.bytesData`）统一输出 `{ type: 'card', data: { data } }`；`formatQQCardText` 规整并剥离纯分享追踪参数后保留完整 `http`/`https` 链接，将其压成单行安全摘要（入站唤醒与后台学习保持占位符防关键词误触）；`extractCardsFromSegments` 同时在历史、详情与合并转发中附带结构化 `cards`（完整可用 `url`、`tag`/`title`/`desc`/`author` 及 `hasCover`），方便模型准确引用给网页或浏览器工具。非邀群卡片自带的外链封面抽取为 `cardCover` 媒体，模型视图不暴露原始 CDN `url`，仅在按需调用 `qq_get_message_images`、`qq_get_image_detail` 或 `qq_get_forward_msg` 时经 `safeFetchBuffer`（SSRF 校验与图片解码/像素边界检查）抓取，不自动预取、学习或收藏。
+- **Ark 卡片消息解码、结构化字段与按需封面查看（`src/qq-card.js`）**：原生历史读取器（`scripts/ntqq_history.py`、`scripts/ntqq_reader_service.py` 解析 protobuf `47901`）与实时探针（`arkElement.bytesData`）统一输出 `{ type: 'card', data: { data } }`；`formatQQCardText` 规整并剥离纯分享追踪参数后保留完整 `http`/`https` 链接，将其压成单行安全摘要（入站唤醒与后台学习保持占位符防关键词误触）；`extractCardsFromSegments` 同时在历史、详情与合并转发中附带结构化 `cards`（完整可用 `url`、`tag`/`title`/`desc`/`author` 及 `hasCover`），方便模型准确引用给网页或浏览器工具。非邀群卡片自带的外链封面抽取为 `cardCover` 媒体，模型视图不暴露原始 CDN `url`，仅在按需调用 `qq_get_message_images`、`qq_get_image_detail` 或 `qq_get_forward_msg` 时经 `safeFetchBuffer`（协议/凭据、重定向、超时、体积与图片解码/像素边界校验）抓取，不自动预取、学习或收藏。
 
 ---
 
@@ -98,15 +99,15 @@
 - **主会话有界诊断（`src/dsh-diagnostics.js`）**：从主会话事件提取结构化工具错误、DSH 图片接纳计数及模型请求重试。重连从快照重建重试状态，回合/步骤边界和成功回复清理状态；重建会话不继承旧重试。WebUI 分别显示等待审批/回答、模型重试和桥接生命周期恢复，图片日志明确区分工具成功与 DSH 附件接纳。
 - **DSH MCP manager 纳管（`plugins/qq-agent-presets/managed-mcp.mjs` 与 `src/dsh-mcp-management.js`）**：仅把桥接的 `qq` 与 `qq-memory` 注册给 DSH 自身的 MCP manager，保留工具命名空间和调用超时。新安装脚本默认生成纳管条目，`--legacy-mcp` 保留旧直连模式，不覆盖其他 manager 配置。WebUI「系统运维 → 诊断与维护」共享一个按需建立的只读状态订阅，可显式探测（初始化、列工具并关闭临时连接）或定向重连选定服务，失败与超时不自动重试。
 - **上下文压缩钩子（`plugins/qq-agent-presets/compaction-persona.mjs` 与 `dsh-host-modules.mjs`）**：仅覆盖宿主 `dsh-compaction-basic` 的 `summarize()` 摘要生成钩子，定位为「近期内容接续」而非永久档案——优先继承近期聊天、电脑/浏览冲浪、自主活动与未完事项，并提炼近期思考中的有效判断/已排除方向（避免压掉后重复思考），同时主动清洗更早已经结束的旧内容（更早记录与长期事实按需通过 QQ 历史或长期记忆工具回查），并用中性客观要点概括且剥离模型偶发输出的外层 `<compacted-summary>` 包裹标签，避免套娃及坏口癖原句跨压缩延续。`dsh-host-modules.mjs` 根据当前 DSH 宿主/CLI 运行入口动态加载同一模块树中的基础压缩引擎、流组装器和 `LlmError` 类（支持桌面版 `app.asar`），不从插件私有依赖猜测宿主版本；共享类身份保留图片卸载错误恢复并继承宿主模型切换前压缩保护，解析失败或实例分裂时 fail-closed 拒绝加载。`desktop-agent` 预设显式针对中文 token 密度校准压缩参数（`thresholdRatio: 0.65`、`headroomTokens: 16384`、`retainRatio: 0.04`、`maxTokens: 8192`）与工具结果剪枝兜底（`50000/20000/4000`，仅熔断异常超大返回，避免误截在读页面或触发双重缓存失效），避免因宿主英文 `4 chars/token` 启发式估算导致压后保留尾过肥。
-- **DSH 内置网页工具**：`desktop-agent` 预设加载 `@deepseek-ai/dsh-tool-web`，默认注册 `web_search` 与 `web_fetch` 并通过 `qq-tool-restrict` 放行；它们调用当前 DSH profile 选择的 `ctx.web` 提供方（与桥接的 `webSearch` 模块分开，随附的 DSH `http` 抓取提供方允许访问本机和内网地址，不经过桥接 `safeFetch`）。
+- **DSH 内置网页工具**：`desktop-agent` 预设加载 `@deepseek-ai/dsh-tool-web`，默认注册 `web_search` 与 `web_fetch`；`qq-tool-restrict.mjs` 不限制任何 DSH 或本机工具（仅核验 `mcp__qq__*` 与当前全局会话绑定）。它们调用当前 DSH profile 选择的 `ctx.web` 提供方（与桥接的 `webSearch` 模块分开，随附的 DSH `http` 抓取提供方不经过桥接 `safeFetch`）。
 - **电脑操作（`dsh-computer-use-win`）**：提供本机桌面操作与不抢焦点的后台浏览器通道（`browserLane` / `browserTab`）；前台键鼠操作支持用户按 Esc 中断。观察屏幕时看到 ChatGPT、DSH、qq-bridge 或开发窗口属于正常现象，提示词要求不关闭、停止或篡改这些底层程序，也不外发内部凭据（详见 [RULES.md](../../RULES.md)）。
 
 ### 2. 长期记忆、后台黑话/表情学习与商城表情
 
 - **A_Memorix 长期记忆（`src/a-memorix-gateway.js` 与 `src/a-memorix-readonly.js`）**：可选记忆的写入、相关度检索、单条读取、合并替换（`memory_replace`）和删除由 Gateway 统一接入；DSH 五个记忆工具、首次会话自身经历摘要和 WebUI 常规记忆操作访问同一 namespace。已认证的本机 WebUI 还可通过只读 SQLite 适配器分页浏览该 namespace 的 `paragraphs` 活动原始段落（agent-call 白名单不开放此路由）。设计和部署前提见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md)。
-- **存量记忆回顾**：`memory-curator` 独立处理同来源已存原文，使用拒绝全部工具的 Host preset 或隔离 headless。桥接核验来源和版本并管理可撤销的派生记录。[回顾流程](MEMORY_ARCHITECTURE.md#旧记忆回顾)
+- **存量记忆回顾**：`memory-curator` 独立处理同来源已存原文，使用拒绝全部工具的 Host preset 或隔离 headless。桥接核验来源和版本并经 Gateway 保存可撤销的派生记录（含二选一保留/淘汰与撤销还原）。[回顾流程](MEMORY_ARCHITECTURE.md#旧记忆回顾)（可选启用 `decision.modules.memoryCurator` 仅对 `qq/` 源候选执行高置信 `keep` 粗筛，`assistant/` 源直达原模型。）
 - **DSH Host 后台分组会话（`src/background-sessions.js`）**：后台任务沿用主角色的 Host Workspace 和 Session 创建接口。`memory-organizer` 归入「长期记忆整理」分组，`chat-learning` 和 `market-analysis` 共用「后台黑话与表情学习」分组。桥接只在首次创建时命名分组，提交任务前登记并命名会话，按请求 ID 读取本回合持久事件，模型选择只作用于当前后台会话；任务完成后按登记 ID 自动归档空闲后台会话（控制台也可手动清理）。`qq-agent-presets` 为四个后台 preset 的 `persona` 设置 `complete: true` 与 `includeRuntimeContext: false`（剥离无关的宿主桌面操作、MCP 资源列表和 Web GUI 提示片段），并注册专属工具与执行守卫：学习仅能读取绑定到当前会话的批次图片，记忆整理仅能调用五个记忆工具。Host 无法预建会话时，桥接回退到隔离的 headless 流程和临时 patch。
-- **黑话、表情语义索引与商城表情包（`src/chat-learning.js`、`src/sticker-memory.js`、`src/market-packs.js`）**：按 QQ 来源分批保存学习队列、证据与知识，`src/learning-assets.js` 按内容哈希保存本地表情（详见 [CHAT_LEARNING.md](CHAT_LEARNING.md)）。`sticker-memory.js` 将表情目录投影到独立的 A_Memorix `qq-bridge-stickers` 空间，QQ 工具按当前会话和普通表情（`regularEnabled`）、商城表情（`marketEnabled`）各自开关将检索命中映射回可发送的稳定 ID；角色复检建议经 WebUI 采纳后生效。`market-packs.js` 支持按包 ID/分享链接读取腾讯商城目录、预览、整包收录与移除；收录时将整包视觉分析任务提交到独立 `market-analysis` 会话，商城原释义与分析注解共同编入表情索引。
+- **黑话、表情语义索引与商城表情包（`src/chat-learning.js`、`src/sticker-memory.js`、`src/market-packs.js`）**：按 QQ 来源分批保存学习队列、证据与知识，`src/learning-assets.js` 按内容哈希保存本地表情（详见 [CHAT_LEARNING.md](CHAT_LEARNING.md)）。可选启用 `decision.modules.stickerFilter` 在图片入批送审前先过滤截图/实拍图。`sticker-memory.js` 将表情目录投影到独立的 A_Memorix `qq-bridge-stickers` 空间，QQ 工具按当前会话和普通表情（`regularEnabled`）、商城表情（`marketEnabled`）各自开关将检索命中映射回可发送的稳定 ID；角色复检建议经 WebUI 采纳后生效。`market-packs.js` 支持按包 ID/分享链接读取腾讯商城目录、预览、整包收录与移除；收录时将整包视觉分析任务提交到独立 `market-analysis` 会话，商城原释义与分析注解共同编入表情索引。
 
 ### 3. 令牌账本、可选游戏工具与文件权限
 
@@ -126,12 +127,13 @@
 
 - `src/native-qq.js` / `src/native-reminders.js`：桌面 QQ 本地通道运行时、常驻 SQLCipher 只读查询连接与按账号持久化的原生提醒水位。
 - `src/autonomy-policy.js` / `src/sleep-schedule.js`：纯函数形式的 QQ 注意信号分类与每日睡眠/起床闹钟计算。
+- `src/decision-client.js` / `src/decision-service.js`：OpenCode Go/Console 与自定义端点的安全 System One HTTP 客户端、400/429 统一 5 次 1 小时兜底熔断器、角色卡 `SHA-256` 唤醒画像提炼缓存，以及群聊读空气、旧记忆粗筛和表情图预筛的 `dryRun` 匿名对照统计与 `state/decision-group-wake-dryrun.jsonl` 完整旁路轨迹记录编排。
 - `src/dsh-client.js` / `src/dsh-diagnostics.js` / `src/dsh-mcp-management.js` / `src/background-sessions.js`：DSH API/鉴权/事件流、主会话有界诊断、MCP manager 状态/探测/重连，以及后台分组会话调度。
 - `src/mcp-qq.js`：以 `mcp__qq__*` 注册 QQ 消息、合并转发、分级看图、表情、戳一戳、状态和主动休息工具。
 - `src/mcp-memory-safe.js` / `src/a-memorix-gateway.js` / `src/a-memorix-readonly.js` / `src/memory-organizer.js`：A_Memorix 长期记忆工具、Gateway 客户端、WebUI 原始记录 SQLite 只读浏览与休息后每日独立整理。
 - `src/chat-learning.js` / `src/learning-api.js` / `src/learning-runner.js` / `src/sticker-memory.js` / `src/market-packs.js`：后台黑话/表情学习、商城表情包收录与整包分析、表情语义索引投影。
 - `src/media-normalize.js` / `src/media-detail.js` / `src/media-video.js` / `src/qq-image-references.js` / `src/qq-message-reference.js`：预览归一化、单图原图/裁剪读取、视频多帧 FFmpeg 抽帧拼图与消息/媒体定位引用。
-- 角色卡与提示模板、安全网络抓取、敏感内容检查和 SQLite token 账本等独立模块。
+- 角色卡与提示模板、有界网络抓取、已知内部密钥/格式外发检查和 SQLite token 账本等独立模块。
 
 ### 2. 渐进式重构顺序与改动原则
 

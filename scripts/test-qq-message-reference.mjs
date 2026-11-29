@@ -319,11 +319,17 @@ test('batch messages can independently select which messages to quote', async ()
     assert.match(invalid.data.error, /第 2 条消息的引用目标/);
     assert.equal(h.calls.onebot.filter((entry) => entry.action === 'send_group_msg').length, 4);
 
-    const sensitive = await call('/api/socialV2/send-message', {
-      method: 'POST', body: { key: 'group:456', messages: [{ text: 'C:\\Users\\Example\\secret.txt', replyToMessageId: 'id:999' }] },
+    const allowedPath = await call('/api/socialV2/send-message', {
+      method: 'POST', body: { key: 'group:456', messages: [{ text: 'token limit 和 C:\\Program Files\\Steam 都可以正常讨论', replyToMessageId: 'id:999' }] },
     });
-    assert.equal(sensitive.status, 403);
-    assert.equal(h.calls.onebot.filter((entry) => entry.action === 'send_group_msg').length, 4);
+    assert.equal(allowedPath.status, 200);
+    assert.equal(h.calls.onebot.filter((entry) => entry.action === 'send_group_msg').length, 5);
+
+    const secretBlocked = await call('/api/socialV2/send-message', {
+      method: 'POST', body: { key: 'group:456', messages: [{ text: 'fixture-console-token', replyToMessageId: 'id:999' }] },
+    });
+    assert.equal(secretBlocked.status, 403);
+    assert.equal(h.calls.onebot.filter((entry) => entry.action === 'send_group_msg').length, 5);
   } finally { await close(); }
 });
 

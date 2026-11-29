@@ -257,6 +257,12 @@ await test('原生图片读取带上原消息定位，只读取当前账号的 Q
     assert.equal(received.key, 'private:123');
     assert.equal(received.messageId, '456');
     assert.equal(received.maxBytes, 512 * 1024, 'native cache selection must use the configured byte limit');
+    const customDirFile = path.join(dir, 'CustomQQ', '999', 'nt_qq', 'nt_data', 'Pic', digest + '.png');
+    fs.mkdirSync(path.dirname(customDirFile), {recursive:true});
+    fs.writeFileSync(customDirFile, PNG);
+    h.bot.getImage = async () => ({file:customDirFile});
+    const customFound = await h.fetchOneBotImage({kind:'image', file:digest}, {key:'private:123', messageId:'457'});
+    assert.deepEqual(customFound.buffer, PNG, '自定义存储盘下的当前账号 nt_data 应允许读取');
     h.bot.getImage = async () => ({file:outside});
     assert.equal(await h.fetchOneBotImage({kind:'image', file:digest}), null);
   } finally {
@@ -755,7 +761,7 @@ await test('Bing RSS / HTML 解析：CDATA、实体、去重、上限', async ()
   assert.equal(parseBingRss(rss, 1).length, 1, 'maxResults 必须生效');
 });
 
-await test('deepseekSearch：没有 key 时报 NO_KEY；非 https 端点直接拒绝', async () => {
+await test('deepseekSearch：没有 key 时报 NO_KEY；非 http(s) 与含凭据端点直接拒绝，兼容 HTTP/Fake-IP/局域网网关', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-dsh-home2-'));
   const oldHome = process.env.DSH_HOME;
   const oldKey = process.env.DEEPSEEK_API_KEY;
@@ -765,19 +771,27 @@ await test('deepseekSearch：没有 key 时报 NO_KEY；非 https 端点直接�
     const noKey = await deepseekSearch('测试', { provider: 'deepseek', apiKeyEnv: 'DEEPSEEK_API_KEY' }).catch((e) => e);
     assert.equal(noKey?.code, 'NO_KEY');
 
-    const insecure = await deepseekSearch('测试', {
+    const badScheme = await deepseekSearch('测试', {
       provider: 'deepseek',
       apiKey: 'sk-test-only-for-unit-test',
-      baseURL: 'http://api.deepseek.com/anthropic/v1'
+      baseURL: 'ftp://api.deepseek.com/anthropic/v1'
     }).catch((e) => e);
-    assert.match(String(insecure?.message), /https/, 'API key 不允许发往 http 端点');
+    assert.match(String(badScheme?.message), /仅允许 http 或 https/, '非法协议必须拒绝');
 
-    const privateHost = await deepseekSearch('测试', {
+    const withCreds = await deepseekSearch('测试', {
       provider: 'deepseek',
       apiKey: 'sk-test-only-for-unit-test',
-      baseURL: 'https://127.0.0.1/anthropic/v1'
+      baseURL: 'https://user:pass@api.deepseek.com/anthropic/v1'
     }).catch((e) => e);
-    assert.match(String(privateHost?.message), /内网|本机|禁止/, 'API key 不允许发往内网/本机端点');
+    assert.match(String(withCreds?.message), /不能包含凭据/, 'URL 内嵌凭据必须拒绝');
+
+    // 验证 http://127.0.0.1 端口不再在 validateSearchEndpoint 阶段被私有地址规则拒绝
+    const localGateway = await deepseekSearch('测试', {
+      provider: 'deepseek',
+      apiKey: 'sk-test-only-for-unit-test',
+      baseURL: 'http://127.0.0.1:9/anthropic/v1'
+    }).catch((e) => e);
+    assert.doesNotMatch(String(localGateway?.message), /内网|本机|禁止|仅允许 http/, '管理员配置的本地/Fake-IP HTTP 网关不应被策略拒发');
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = oldHome;
     if (oldKey === undefined) delete process.env.DEEPSEEK_API_KEY; else process.env.DEEPSEEK_API_KEY = oldKey;

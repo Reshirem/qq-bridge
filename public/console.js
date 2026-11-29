@@ -2206,7 +2206,7 @@ marketEl('PackItems').addEventListener('click', event => {
 });
 
 const consolePages = {
-  overview: '运行总览', sessions: '主会话', persona: '人格与提示词', model: '模型设置',
+  overview: '运行总览', sessions: '主会话', persona: '人格与提示词', model: '模型设置', decision: '决策模型',
   'social-v2': 'QQ 消息', 'qq-settings': '提醒与发送',
   memory: '长期记忆', 'memory-organizer': '整理任务', 'memory-settings': '记忆服务设置',
   learning: '后台学习', slang: '黑话记录', stickers: '聊天表情', 'market-stickers': '商城表情',
@@ -2475,9 +2475,11 @@ const curatorLabels = { keep:'保留原样', merge:'合并重复', timeline:'整
 let curatorActionBusy = false;
 function renderCurator(view) {
   const pause = document.getElementById('curatorPause');
+  const prune = document.getElementById('curatorPrune');
   const status = document.getElementById('curatorStatus');
   const recent = document.getElementById('curatorRecent');
   pause.disabled = !view || view.unavailable || curatorActionBusy;
+  prune.disabled = !view || view.unavailable || view.busy || curatorActionBusy;
   pause.textContent = view?.paused ? '继续回顾' : '暂停回顾';
   if (!view || view.unavailable) { status.textContent = view?.error || '回顾服务尚不可用'; recent.replaceChildren(); return; }
   const phase = view.paused ? (view.busy ? '当前组结束后暂停' : '已暂停') : view.busy ? '回顾中' : '等待下次检查';
@@ -2512,7 +2514,8 @@ function renderCurator(view) {
 }
 async function changeCurator(action, id) {
   if (curatorActionBusy) return;
-  if (action === 'undo' && !confirm('撤销这次回顾生成的记录？原始记忆将保留。')) return;
+  if (action === 'undo' && !confirm('撤销这次回顾生成的记录？已减量删除的原记忆将尝试自动恢复。')) return;
+  if (action === 'prune_superseded' && !confirm('确认清理库中已被合并、时间线整合或取代的旧原文？仅在核实新整合记录仍在库内时删除旧原文。')) return;
   curatorActionBusy = true;
   const status = document.getElementById('curatorActionStatus');
   try {
@@ -2520,12 +2523,15 @@ async function changeCurator(action, id) {
     const response = await api('/api/memory/curator', 'POST', {action,id});
     if (!response.ok) throw Error(response.error || '操作失败');
     memoryOrganizerData.curator = response.curator;
-    status.textContent = '已更新';
+    status.textContent = response.pruned
+      ? `已清理 ${response.pruned.removed} 条旧原文（候选 ${response.pruned.candidates} / 共扫描 ${response.pruned.scanned} 条）`
+      : '已更新';
     scheduleMemoryOrganizerRefresh();
   } catch (error) { status.textContent = error.message; }
   finally { curatorActionBusy = false; renderCurator(memoryOrganizerData?.curator); }
 }
 document.getElementById('curatorPause').addEventListener('click', () => changeCurator(memoryOrganizerData?.curator?.paused ? 'resume' : 'pause'));
+document.getElementById('curatorPrune').addEventListener('click', () => changeCurator('prune_superseded'));
 async function refreshMemoryOrganizer({ silent = false } = {}) {
   if (memoryOrganizerLoading) return;
   memoryOrganizerLoading = true;
@@ -3070,6 +3076,9 @@ async function loadPage(page, force = false) {
     case 'model':
       if (loadForms) jobs.push(refreshDshModel());
       break;
+    case 'decision':
+      jobs.push(refreshDecisionStatus(loadForms));
+      break;
     case 'social-v2':
       jobs.push(refreshQQDashboard());
       break;
@@ -3202,6 +3211,521 @@ document.getElementById('memorySave').addEventListener('click', () => saveMemory
 document.getElementById('memoryReplace').addEventListener('click', () => saveMemory(true));
 document.getElementById('memoryDelete').addEventListener('click', deleteMemory);
 document.getElementById('memoryClear').addEventListener('click', resetMemoryEditor);
+function decisionEl(id) { return document.getElementById(id); }
+
+function populateDecisionModelSelect(selectId, wrapId, customId, items, currentValue, { allowEmpty = false, emptyLabel = '不使用兜底（直接放行）' } = {}) {
+  const select = decisionEl(selectId);
+  const wrap = decisionEl(wrapId);
+  const custom = decisionEl(customId);
+  const list = Array.isArray(items) ? items : [];
+  select.replaceChildren();
+  if (allowEmpty) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = emptyLabel;
+    select.append(opt);
+  }
+  const ids = new Set();
+  for (const item of list) {
+    const opt = document.createElement('option');
+    opt.value = item.id;
+    opt.textContent = item.label || item.id;
+    select.append(opt);
+    ids.add(item.id);
+  }
+  const customOpt = document.createElement('option');
+  customOpt.value = '__custom__';
+  customOpt.textContent = '自定义模型 ID…';
+  select.append(customOpt);
+
+  const val = String(currentValue ?? '').trim();
+  if (!val && allowEmpty) {
+    select.value = '';
+    wrap.hidden = true;
+    custom.value = '';
+  } else if (ids.has(val)) {
+    select.value = val;
+    wrap.hidden = true;
+    custom.value = '';
+  } else {
+    select.value = '__custom__';
+    wrap.hidden = false;
+    custom.value = val;
+  }
+}
+
+function readDecisionModelSelect(selectId, customId) {
+  const val = decisionEl(selectId).value;
+  return val === '__custom__' ? decisionEl(customId).value.trim() : val;
+}
+
+function syncDecisionFieldVisibility() {
+  decisionEl('decisionEndpointWrap').hidden = decisionEl('decisionProvider').value !== 'custom';
+  decisionEl('decisionRoleCustomFields').hidden = decisionEl('decisionRoleProvider').value !== 'custom';
+  const pairs = [
+    ['decisionRoleModelSelect', 'decisionRoleModelCustomWrap'],
+    ['decisionWakeModelSelect', 'decisionWakeModelCustomWrap'],
+    ['decisionWakeFallbackSelect', 'decisionWakeFallbackCustomWrap'],
+    ['decisionCuratorModelSelect', 'decisionCuratorModelCustomWrap'],
+    ['decisionCuratorFallbackSelect', 'decisionCuratorFallbackCustomWrap'],
+    ['decisionStickerModelSelect', 'decisionStickerModelCustomWrap'],
+    ['decisionStickerFallbackSelect', 'decisionStickerFallbackCustomWrap'],
+  ];
+  for (const [selId, wrapId] of pairs) {
+    decisionEl(wrapId).hidden = decisionEl(selId).value !== '__custom__';
+  }
+}
+
+function renderDecisionTable(headers, rows, emptyText) {
+  if (!rows.length) {
+    const p = document.createElement('p');
+    p.className = 'meta';
+    p.textContent = emptyText;
+    return p;
+  }
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const htr = document.createElement('tr');
+  for (const h of headers) {
+    const th = document.createElement('th');
+    th.textContent = h;
+    htr.append(th);
+  }
+  thead.append(htr);
+  const tbody = document.createElement('tbody');
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    for (const cell of r) {
+      const td = document.createElement('td');
+      td.textContent = String(cell);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  return table;
+}
+
+function renderDecisionRuntime(data) {
+  const wrap = decisionEl('decisionRuntimeStatus');
+  wrap.replaceChildren();
+  const guard = data.usageGuard || {};
+  const rt = data.runtime || {};
+  const lastUsage = guard.lastStatus;
+  const usageLine = document.createElement('p');
+  usageLine.className = 'meta';
+  if (guard.supported && lastUsage) {
+    const parts = [
+      lastUsage.rollingPercent != null ? `5h ${lastUsage.rollingPercent.toFixed(1)}%` : null,
+      lastUsage.weeklyPercent != null ? `周 ${lastUsage.weeklyPercent.toFixed(1)}%` : null,
+      lastUsage.monthlyPercent != null ? `月 ${lastUsage.monthlyPercent.toFixed(1)}%` : null,
+    ].filter(Boolean);
+    usageLine.textContent = `OpenCode Go 额度监控：${parts.join(' · ') || '已查询'}（最高 ${Number(lastUsage.maxPercent || 0).toFixed(1)}%）`;
+  } else {
+    usageLine.textContent = guard.supported
+      ? 'OpenCode Go 额度监控：已开启（按 5 分钟冷却在调用前探测）'
+      : 'Go 额度监控：当前供应商不适用（仅 OpenCode Go 支持）';
+  }
+  wrap.append(usageLine);
+
+  if (rt.quotaPaused) {
+    const q = document.createElement('p');
+    q.className = 'err';
+    q.textContent = `配额/双 429 保护暂停中：剩余约 ${Math.ceil((rt.quotaRemainingMs || 0) / 1000)} 秒（${rt.quotaPauseReason || '已放行主流程'}）`;
+    wrap.append(q);
+  }
+
+  const rows = (rt.breakers || []).map((b) => [
+    b.kind === 'policy' ? '400 风控' : '429 限流',
+    b.scopeKey || '-',
+    b.model || '-',
+    b.open ? `已熔断（剩 ${Math.ceil((b.remainingMs || 0) / 60000)} 分钟）` : `累计 ${b.failures} 次`,
+    b.lastError || '-',
+  ]);
+  wrap.append(renderDecisionTable(['类型', '作用域', '主模型', '状态', '最近原因'], rows, '当前所有模型均正常工作，无活跃 400 / 429 熔断。'));
+}
+
+function renderDecisionMetrics(data) {
+  const wrap = decisionEl('decisionMetricsSummary');
+  wrap.replaceChildren();
+  const m = data.metrics || {};
+  const summary = document.createElement('p');
+  summary.className = 'meta';
+  summary.textContent = `总请求：${m.totalCalls || 0} 次 ｜ 触发兜底：${m.fallbackCalls || 0} 次 ｜ 保护放行：${m.failOpenCount || 0} 次 ｜ 累计估算 Go allowance：$${Number(m.allowanceUsd || 0).toFixed(4)}`;
+  wrap.append(summary);
+
+  const gw = m.groupWake || {};
+  const hot = gw.matrix?.hot || {};
+  const cold = gw.matrix?.cold || {};
+  const wakeRows = [
+    ['热群（groupFollowup）', `${hot.wake?.replied || 0} / ${hot.wake?.silent || 0}`, `${hot.defer?.replied || 0} / ${hot.defer?.silent || 0}`, `${hot.ignore?.replied || 0} / ${hot.ignore?.silent || 0}`],
+    ['冷群（groupActivity）', `${cold.wake?.replied || 0} / ${cold.wake?.silent || 0}`, `${cold.defer?.replied || 0} / ${cold.defer?.silent || 0}`, `${cold.ignore?.replied || 0} / ${cold.ignore?.silent || 0}`],
+  ];
+  const hWake = document.createElement('h4');
+  hWake.textContent = `模块 A 群聊读空气对照（评估 ${gw.evaluated || 0} 次 ｜ 冷群单表情直忽略 ${gw.coldFastPathIgnored || 0} 次 ｜ 拟抑制实际回复/沉默：${gw.wouldSuppressReplied || 0} / ${gw.wouldSuppressSilent || 0}）`;
+  wrap.append(hWake, renderDecisionTable(['场景', '拟唤醒(回/静)', '拟延后(回/静)', '拟忽略(回/静)'], wakeRows, ''));
+
+  const mc = m.memoryCurator || {};
+  const mcRows = Object.entries(mc.buckets || {}).map(([thr, b]) => [
+    `>= ${thr}`,
+    `${b.keepPruned || 0} / ${mc.totalKeep || 0}`,
+    `${b.nonKeepPruned || 0} / ${mc.totalNonKeep || 0}`,
+  ]);
+  const hCurator = document.createElement('h4');
+  hCurator.textContent = `模块 B 旧记忆粗筛分档标定（qq/ 评估 ${mc.evaluated || 0} 次 ｜ 跳过自身经历 ${mc.skippedAssistant || 0} 次 ｜ 一致 ${mc.exactMatches || 0} 次）`;
+  wrap.append(hCurator, renderDecisionTable(['keep 门槛', '真实 keep 命中', '非 keep 误剪'], mcRows, '暂无对照样本。'));
+
+  const sf = m.stickerFilter || {};
+  const sfRows = [[
+    sf.evaluated || 0,
+    sf.wouldReject || 0,
+    sf.rejected || 0,
+    `${sf.rejectMatchedNotSticker || 0} 对 / ${sf.rejectMissedRealSticker || 0} 误杀`,
+    `${sf.passWasSticker || 0} 表情 / ${sf.passNotSticker || 0} 非表情`,
+  ]];
+  const hSticker = document.createElement('h4');
+  hSticker.textContent = '模块 C 表情图预筛对照';
+  wrap.append(hSticker, renderDecisionTable(['已筛图数', '拟拦截', '实拦截', '拒识复核', '放行复核'], sfRows, ''));
+
+  const evRows = (m.recentEvents || []).slice().reverse().slice(0, 12).map((e) => [
+    new Date(e.at).toLocaleTimeString(),
+    e.module,
+    e.mode || '-',
+    e.result + (e.confidence ? ` (${Number(e.confidence).toFixed(2)})` : ''),
+    e.usedModel + (e.usedFallback ? ' [兜底]' : ''),
+    (e.dryRun ? '[旁路] ' : '') + (e.outcome || ''),
+  ]);
+  const hEv = document.createElement('h4');
+  hEv.textContent = '最近匿名决策摘要（零聊天正文）';
+  wrap.append(hEv, renderDecisionTable(['时间', '模块', '模式', '结果', '执行模型', '处置'], evRows, '暂无最近调用记录。'));
+}
+
+async function refreshDecisionStatus(loadForm = true) {
+  const statusEl = decisionEl('decisionStatusText');
+  try {
+    const resp = await api('/api/decision/status');
+    if (!resp.ok || !resp.decision) throw new Error(resp.error || '无法读取决策状态');
+    const data = resp.decision;
+    const cfg = data.config || {};
+    const cred = data.credentials || {};
+    const rp = data.roleProfile || {};
+    const cat = data.catalog?.models || {};
+
+    statusEl.textContent = cfg.enabled
+      ? `已启用（${cfg.provider}）｜ 群聊:${cfg.modules?.groupWake?.enabled ? (cfg.modules.groupWake.dryRun ? '旁路' : '生效') : '关'} · 旧记忆:${cfg.modules?.memoryCurator?.enabled ? (cfg.modules.memoryCurator.dryRun ? '旁路' : '生效') : '关'} · 表情筛:${cfg.modules?.stickerFilter?.enabled ? (cfg.modules.stickerFilter.dryRun ? '旁路' : '生效') : '关'}`
+      : '未启用（主流程保持原逻辑运行）';
+    statusEl.className = cfg.enabled ? 'meta ok' : 'meta';
+
+    const sourceNames = { secrets: '控制台密钥库', config: 'config.json', env: '环境变量', 'dsh-credentials': 'DSH 凭据库', draft: '本次输入', none: '未配置' };
+    const formatCredSource = (src, matched) => {
+      const label = sourceNames[src] || src;
+      return matched ? `${label} (${matched})` : label;
+    };
+    decisionEl('decisionApiKeyStatus').textContent = `决策 Key 状态：${cred.apiKeyConfigured ? `已就绪（来源：${formatCredSource(cred.apiKeySource, cred.apiKeyEnvMatched)}，不回显）` : '尚未配置'} ｜ 提炼 Key：${cred.roleApiKeyConfigured ? `已就绪（${formatCredSource(cred.roleApiKeySource, cred.roleApiKeyEnvMatched)}）` : '尚未配置'} ｜ A_Memorix LLM：${cred.roleMemoryLlmReady ? '可用作回退' : '未配置'}`;
+
+    decisionEl('decisionRolePreviewMeta').textContent = rp.activeRole
+      ? `当前人格：${rp.activeRole}（卡哈希 ${rp.activeHash || '-'}）｜ 缓存状态：${rp.cached ? '已命中最新哈希' : '待生成或已回退'} ｜ 字数：${rp.profileChars || 0} ｜ 源：${rp.source || '-'}`
+      : '当前未启用任何人格卡';
+    decisionEl('decisionRolePreviewText').textContent = rp.profileText || '（暂无缓存摘要；启用并配置好密钥后会在换卡/改卡时自动提炼）';
+
+    if (loadForm) {
+      decisionEl('decisionEnabled').checked = cfg.enabled === true;
+      decisionEl('decisionProvider').value = cfg.provider || 'opencode-go';
+      decisionEl('decisionEndpoint').value = cfg.endpoint || '';
+      decisionEl('decisionApiKey').value = '';
+      decisionEl('decisionClearApiKey').checked = false;
+      decisionEl('decisionApiKeyEnv').value = cfg.apiKeyEnv || 'OPENCODE_API_KEY';
+      decisionEl('decisionTimeoutMs').value = Number(cfg.timeoutMs || 5000);
+      decisionEl('decisionBreakerThreshold').value = Number(cfg.breakers?.threshold || 5);
+      decisionEl('decisionBreakerCooldownMin').value = Math.round(Number(cfg.breakers?.cooldownMs || 3600000) / 60000);
+      decisionEl('decisionQuotaPauseMin').value = Math.round(Number(cfg.breakers?.quotaPauseMs || 300000) / 60000);
+      decisionEl('decisionUsageGuardEnabled').checked = cfg.usageGuard?.enabled !== false;
+      decisionEl('decisionUsageGuardPercent').value = Number(cfg.usageGuard?.pauseAtPercent || 85);
+
+      const rpCfg = cfg.roleProfile || {};
+      decisionEl('decisionRoleProvider').value = rpCfg.provider || 'opencode-go';
+      populateDecisionModelSelect('decisionRoleModelSelect', 'decisionRoleModelCustomWrap', 'decisionRoleModelCustom', cat.roleProfile || [], rpCfg.model || 'gemini-4-argon');
+      decisionEl('decisionRoleFallbackMemory').checked = rpCfg.fallbackToMemoryLlm !== false;
+      decisionEl('decisionRoleMaxChars').value = Number(rpCfg.maxChars || 800);
+      decisionEl('decisionRoleTimeoutMs').value = Number(rpCfg.timeoutMs || 15000);
+      decisionEl('decisionRoleEndpoint').value = rpCfg.endpoint || '';
+      decisionEl('decisionRoleApiKey').value = '';
+      decisionEl('decisionRoleClearApiKey').checked = false;
+      decisionEl('decisionRoleApiKeyEnv').value = rpCfg.apiKeyEnv || '';
+
+      const gw = cfg.modules?.groupWake || {};
+      decisionEl('decisionWakeEnabled').checked = gw.enabled === true;
+      decisionEl('decisionWakeDryRun').checked = gw.dryRun !== false;
+      populateDecisionModelSelect('decisionWakeModelSelect', 'decisionWakeModelCustomWrap', 'decisionWakeModelCustom', cat.groupWake || [], gw.model || 'gemini-decision-1');
+      populateDecisionModelSelect('decisionWakeFallbackSelect', 'decisionWakeFallbackCustomWrap', 'decisionWakeFallbackCustom', cat.groupWake || [], gw.fallbackModel ?? 'jev-1.14', { allowEmpty: true });
+      decisionEl('decisionWakeIgnoreConfidence').value = Number(gw.ignoreConfidence ?? 0.78);
+      decisionEl('decisionWakeContextMessages').value = Number(gw.contextMessages ?? 10);
+      decisionEl('decisionWakeIncludeImages').checked = gw.includeImages !== false;
+      decisionEl('decisionWakeMaxImages').value = Number(gw.maxImages ?? 2);
+      decisionEl('decisionWakeIgnoreIdleLoneSticker').checked = gw.ignoreIdleLoneSticker !== false;
+
+      const mc = cfg.modules?.memoryCurator || {};
+      decisionEl('decisionCuratorEnabled').checked = mc.enabled === true;
+      decisionEl('decisionCuratorDryRun').checked = mc.dryRun !== false;
+      populateDecisionModelSelect('decisionCuratorModelSelect', 'decisionCuratorModelCustomWrap', 'decisionCuratorModelCustom', cat.memoryCurator || [], mc.model || 'jev-1.14');
+      populateDecisionModelSelect('decisionCuratorFallbackSelect', 'decisionCuratorFallbackCustomWrap', 'decisionCuratorFallbackCustom', cat.memoryCurator || [], mc.fallbackModel ?? '', { allowEmpty: true });
+      decisionEl('decisionCuratorSkipAssistant').checked = mc.skipAssistantOrigin !== false;
+      decisionEl('decisionCuratorKeepConfidence').value = Number(mc.keepConfidence ?? 0.65);
+
+      const sf = cfg.modules?.stickerFilter || {};
+      decisionEl('decisionStickerEnabled').checked = sf.enabled === true;
+      decisionEl('decisionStickerDryRun').checked = sf.dryRun !== false;
+      populateDecisionModelSelect('decisionStickerModelSelect', 'decisionStickerModelCustomWrap', 'decisionStickerModelCustom', cat.stickerFilter || [], sf.model || 'gpt-6-luna-decision');
+      populateDecisionModelSelect('decisionStickerFallbackSelect', 'decisionStickerFallbackCustomWrap', 'decisionStickerFallbackCustom', cat.stickerFilter || [], sf.fallbackModel ?? 'gemini-decision-1', { allowEmpty: true });
+      decisionEl('decisionStickerRejectConfidence').value = Number(sf.rejectConfidence ?? 0.85);
+      decisionEl('decisionStickerMaxProb').value = Number(sf.maxStickerProb ?? 0.20);
+      decisionEl('decisionStickerMaxDim').value = Number(sf.maxDimension ?? 512);
+
+      syncDecisionFieldVisibility();
+    }
+
+    renderDecisionRuntime(data);
+    renderDecisionMetrics(data);
+    const tr = data.dryRunTraces || {};
+    const traceMeta = decisionEl('decisionTracesMeta');
+    if (traceMeta) {
+      traceMeta.textContent = tr.file
+        ? `当前本地已记录 ${Number(tr.count || 0)} / ${Number(tr.maxLines || 500)} 条（进行中观测 ${Number(tr.pendingCount || 0)} 条，文件 ${tr.file}，状态=${tr.enabled ? '录制中' : '未开启或已切拦截'}）。`
+        : '本地 trace 文件未启用。';
+    }
+  } catch (error) {
+    statusEl.textContent = '读取决策模型状态失败：' + (error?.message || '未知错误');
+    statusEl.className = 'meta err';
+  }
+}
+
+async function saveDecisionSettings() {
+  const msg = decisionEl('decisionSaveMsg');
+  const btn = decisionEl('decisionSaveBtn');
+  btn.disabled = true;
+  msg.textContent = '正在校验并保存…';
+  msg.className = 'meta';
+  try {
+    const resp = await api('/api/decision/settings', 'POST', {
+      enabled: decisionEl('decisionEnabled').checked,
+      provider: decisionEl('decisionProvider').value,
+      endpoint: decisionEl('decisionEndpoint').value.trim(),
+      apiKey: document.getElementById('decisionApiKey').value,
+      clearApiKey: decisionEl('decisionClearApiKey').checked,
+      apiKeyEnv: decisionEl('decisionApiKeyEnv').value.trim(),
+      timeoutMs: Number(decisionEl('decisionTimeoutMs').value),
+      usageGuard: {
+        enabled: decisionEl('decisionUsageGuardEnabled').checked,
+        pauseAtPercent: Number(decisionEl('decisionUsageGuardPercent').value),
+      },
+      breakers: {
+        threshold: Number(decisionEl('decisionBreakerThreshold').value),
+        cooldownMs: Number(decisionEl('decisionBreakerCooldownMin').value) * 60000,
+        quotaPauseMs: Number(decisionEl('decisionQuotaPauseMin').value) * 60000,
+      },
+      roleProfile: {
+        provider: decisionEl('decisionRoleProvider').value,
+        model: readDecisionModelSelect('decisionRoleModelSelect', 'decisionRoleModelCustom'),
+        fallbackToMemoryLlm: decisionEl('decisionRoleFallbackMemory').checked,
+        endpoint: decisionEl('decisionRoleEndpoint').value.trim(),
+        apiKey: document.getElementById('decisionRoleApiKey').value,
+        clearApiKey: decisionEl('decisionRoleClearApiKey').checked,
+        apiKeyEnv: decisionEl('decisionRoleApiKeyEnv').value.trim(),
+        maxChars: Number(decisionEl('decisionRoleMaxChars').value),
+        timeoutMs: Number(decisionEl('decisionRoleTimeoutMs').value),
+      },
+      modules: {
+        groupWake: {
+          enabled: decisionEl('decisionWakeEnabled').checked,
+          dryRun: decisionEl('decisionWakeDryRun').checked,
+          model: readDecisionModelSelect('decisionWakeModelSelect', 'decisionWakeModelCustom'),
+          fallbackModel: readDecisionModelSelect('decisionWakeFallbackSelect', 'decisionWakeFallbackCustom'),
+          ignoreConfidence: Number(decisionEl('decisionWakeIgnoreConfidence').value),
+          contextMessages: Number(decisionEl('decisionWakeContextMessages').value),
+          includeImages: decisionEl('decisionWakeIncludeImages').checked,
+          maxImages: Number(decisionEl('decisionWakeMaxImages').value),
+          ignoreIdleLoneSticker: decisionEl('decisionWakeIgnoreIdleLoneSticker').checked,
+        },
+        memoryCurator: {
+          enabled: decisionEl('decisionCuratorEnabled').checked,
+          dryRun: decisionEl('decisionCuratorDryRun').checked,
+          model: readDecisionModelSelect('decisionCuratorModelSelect', 'decisionCuratorModelCustom'),
+          fallbackModel: readDecisionModelSelect('decisionCuratorFallbackSelect', 'decisionCuratorFallbackCustom'),
+          skipAssistantOrigin: decisionEl('decisionCuratorSkipAssistant').checked,
+          keepConfidence: Number(decisionEl('decisionCuratorKeepConfidence').value),
+        },
+        stickerFilter: {
+          enabled: decisionEl('decisionStickerEnabled').checked,
+          dryRun: decisionEl('decisionStickerDryRun').checked,
+          model: readDecisionModelSelect('decisionStickerModelSelect', 'decisionStickerModelCustom'),
+          fallbackModel: readDecisionModelSelect('decisionStickerFallbackSelect', 'decisionStickerFallbackCustom'),
+          rejectConfidence: Number(decisionEl('decisionStickerRejectConfidence').value),
+          maxStickerProb: Number(decisionEl('decisionStickerMaxProb').value),
+          maxDimension: Number(decisionEl('decisionStickerMaxDim').value),
+        },
+      },
+    });
+    if (!resp.ok) throw new Error(resp.error || '保存失败');
+    await refreshDecisionStatus(true);
+    msg.textContent = '✅ 决策模型配置已保存并立即生效（密钥不回显）';
+    msg.className = 'meta ok';
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '保存失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById('decisionRefresh').addEventListener('click', () => refreshDecisionStatus(true));
+document.getElementById('decisionSaveBtn').addEventListener('click', saveDecisionSettings);
+document.getElementById('decisionProvider').addEventListener('change', syncDecisionFieldVisibility);
+document.getElementById('decisionRoleProvider').addEventListener('change', syncDecisionFieldVisibility);
+for (const selId of [
+  'decisionRoleModelSelect',
+  'decisionWakeModelSelect',
+  'decisionWakeFallbackSelect',
+  'decisionCuratorModelSelect',
+  'decisionCuratorFallbackSelect',
+  'decisionStickerModelSelect',
+  'decisionStickerFallbackSelect',
+]) {
+  document.getElementById(selId).addEventListener('change', syncDecisionFieldVisibility);
+}
+document.getElementById('decisionClearApiKey').addEventListener('change', (event) => {
+  if (event.target.checked) document.getElementById('decisionApiKey').value = '';
+});
+document.getElementById('decisionRoleClearApiKey').addEventListener('change', (event) => {
+  if (event.target.checked) document.getElementById('decisionRoleApiKey').value = '';
+});
+document.getElementById('decisionTestBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('decisionTestBtn');
+  const msg = document.getElementById('decisionTestMsg');
+  btn.disabled = true;
+  msg.textContent = '正在请求测试探测…';
+  msg.className = 'meta';
+  try {
+    const model = readDecisionModelSelect('decisionWakeModelSelect', 'decisionWakeModelCustom');
+    const draftVal = document.getElementById('decisionApiKey').value;
+    const r = await api('/api/decision/test', 'POST', {
+      model,
+      provider: decisionEl('decisionProvider').value,
+      endpoint: decisionEl('decisionEndpoint').value.trim(),
+      apiKey: draftVal,
+      clearApiKey: decisionEl('decisionClearApiKey').checked,
+      apiKeyEnv: decisionEl('decisionApiKeyEnv').value.trim(),
+    });
+    if (!r.ok) throw new Error(r.error || '测试失败');
+    const sourceNames = { secrets: '控制台密钥库', config: 'config.json', env: '环境变量', 'dsh-credentials': 'DSH 凭据库', draft: '本次输入', none: '未配置' };
+    const srcText = (sourceNames[r.keySource] || r.keySource || '-') + (r.matchedEnv ? `(${r.matchedEnv})` : '');
+    msg.textContent = `✅ 连通成功（${r.model}，来源=${srcText}，${r.latencyMs}ms，结果=${r.action}(${Number(r.confidence || 0).toFixed(2)})，allowance=$${Number(r.allowanceUsd || 0).toFixed(5)}）`;
+    msg.className = 'meta ok';
+    await refreshDecisionStatus(false);
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '测试失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+});
+document.getElementById('decisionRoleRefreshBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('decisionRoleRefreshBtn');
+  const msg = document.getElementById('decisionRoleRefreshMsg');
+  btn.disabled = true;
+  msg.textContent = '正在提炼当前角色卡…';
+  msg.className = 'meta';
+  try {
+    const r = await api('/api/decision/role-profile/refresh', 'POST', {});
+    if (!r.ok) throw new Error(r.error || '提炼失败');
+    msg.textContent = `✅ 已更新（${r.roleProfile?.profileChars || 0} 字，源=${r.roleProfile?.source || '-'}）`;
+    msg.className = 'meta ok';
+    await refreshDecisionStatus(false);
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '提炼失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+});
+document.getElementById('decisionResetBreakersBtn').addEventListener('click', async () => {
+  const msg = document.getElementById('decisionResetBreakersMsg');
+  const r = await api('/api/decision/breakers/reset', 'POST', {});
+  msg.textContent = r.ok ? '✅ 已清除全部熔断与保护暂停' : '❌ 重置失败';
+  msg.className = r.ok ? 'meta ok' : 'meta err';
+  if (r.ok) await refreshDecisionStatus(false);
+});
+document.getElementById('decisionResetMetricsBtn').addEventListener('click', async () => {
+  const msg = document.getElementById('decisionResetMetricsMsg');
+  const r = await api('/api/decision/metrics/reset', 'POST', {});
+  msg.textContent = r.ok ? '✅ 已清空旁路统计' : '❌ 清空失败';
+  msg.className = r.ok ? 'meta ok' : 'meta err';
+  if (r.ok) await refreshDecisionStatus(false);
+});
+async function loadDecisionDryRunTraces() {
+  const btn = decisionEl('decisionTracesLoadBtn');
+  const msg = decisionEl('decisionTracesMsg');
+  const out = decisionEl('decisionTracesOutput');
+  const meta = decisionEl('decisionTracesMeta');
+  btn.disabled = true;
+  msg.textContent = '正在加载…';
+  msg.className = 'meta';
+  try {
+    const r = await api('/api/decision/traces?limit=50', 'GET');
+    if (!r.ok) throw new Error(r.error || '加载失败');
+    const list = Array.isArray(r.traces) ? r.traces : [];
+    if (meta) {
+      meta.textContent = `本地共 ${Number(r.total || 0)} / ${Number(r.maxLines || 500)} 条，已显示最近 ${list.length} 条（${r.file || 'state/decision-group-wake-dryrun.jsonl'}）。`;
+    }
+    if (!list.length) {
+      out.textContent = '（暂无 dry-run 完整对照记录；开启决策总开关与群聊唤醒预筛且保持 dryRun=true 后，每次群聊评估并结束主回合会落盘一条记录。）';
+    } else {
+      out.textContent = [...list].reverse().map((item, idx) => {
+        const gt = item.groundTruth || {};
+        const dec = item.decision || {};
+        const ctx = item.context || {};
+        const msgs = Array.isArray(ctx.messages)
+          ? ctx.messages.map((m) => `  [${m.at || m.ago || ''}] ${m.senderAlias || ''}(${m.senderId || ''}): ${m.text || ''}${Array.isArray(m.stickerNotes) && m.stickerNotes.length ? ' [表情:' + m.stickerNotes.join(';') + ']' : ''}`).join('\n')
+          : '';
+        const imgs = Array.isArray(ctx.images) && ctx.images.length
+          ? '\n  图片元数据(' + ctx.images.length + '): ' + ctx.images.map((im) => `#${im.index} ${im.mimeType} ${im.bytes}B${im.note ? ' (' + im.note + ')' : ''}`).join(' | ')
+          : '';
+        const replies = Array.isArray(gt.replyTexts) && gt.replyTexts.length ? gt.replyTexts.join(' / ') : '';
+        const stickers = Array.isArray(gt.replyStickers) && gt.replyStickers.length ? gt.replyStickers.join(' / ') : '';
+        return [
+          `=== #${idx + 1} | ${new Date(item.createdAt || 0).toLocaleString()} | ${item.groupKey || ''} (${item.mode || ''}) ===`,
+          `决策: action=${dec.action ?? (dec.failOpen ? 'fail-open' : '-')} conf=${Number(dec.confidence || 0).toFixed(2)} rel=${dec.relevance != null ? Number(dec.relevance).toFixed(2) : '-'} interest=${dec.interestScore ?? '-'} wouldSuppress=${Boolean(dec.wouldSuppress)} model=${dec.usedModel || '-'}${dec.usedFallback ? '(fallback)' : ''} (${dec.latencyMs || 0}ms)`,
+          `主回合结果: outcome=${gt.outcome || '-'} turnReason=${item.turnReason || '-'} didReadGroup=${Boolean(gt.didReadGroup)} replies=${gt.replyCount || 0} stickers=${gt.stickerCount || 0} latency=${gt.replyLatencyMs != null ? gt.replyLatencyMs + 'ms' : '-'}`,
+          replies ? `回复文本: ${replies}` : '',
+          stickers ? `回复表情: ${stickers}` : '',
+          `画像摘要(${ctx.roleName || '无'}, hash=${ctx.roleProfileHash || '-'}):\n${ctx.roleProfileText || '(空)'}`,
+          `群聊输入:\n${msgs}${imgs}`,
+        ].filter(Boolean).join('\n');
+      }).join('\n\n');
+    }
+    msg.textContent = `✅ 已加载 ${list.length} 条`;
+    msg.className = 'meta ok';
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '加载失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+document.getElementById('decisionTracesLoadBtn').addEventListener('click', () => {
+  void loadDecisionDryRunTraces();
+});
+document.getElementById('decisionTracesClearBtn').addEventListener('click', async () => {
+  const msg = decisionEl('decisionTracesMsg');
+  const r = await api('/api/decision/traces/clear', 'POST', {});
+  msg.textContent = r.ok ? '✅ 已清空 Dry-Run 记录' : '❌ 清空失败';
+  msg.className = r.ok ? 'meta ok' : 'meta err';
+  if (r.ok) {
+    const out = decisionEl('decisionTracesOutput');
+    if (out) out.textContent = '（记录已清空）';
+    await refreshDecisionStatus(false);
+  }
+});
+
 window.addEventListener('popstate', () => setConsolePage(location.hash.slice(1)));
 document.querySelector('.skip-link').addEventListener('click', event => {
   event.preventDefault();
@@ -3718,6 +4242,7 @@ function pollVisiblePage() {
   switch (currentConsolePage) {
     case 'overview': void loadPage('overview'); break;
     case 'sessions': void refreshDesktopAgentStatus(); break;
+    case 'decision': void refreshDecisionStatus(false); break;
     case 'social-v2': void refreshQQDashboard(); break;
     case 'operations': void refresh(); break;
     case 'maintenance': void refreshDshMcp(); break;

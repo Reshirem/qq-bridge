@@ -125,5 +125,63 @@
     "maxTokens": 4096,
     "maxResults": 8,
     "timeoutMs": 35000
+  },
+  "decision": {
+    "enabled": false,
+    "provider": "opencode-go",
+    "endpoint": "",
+    "apiKey": "",
+    "apiKeyEnv": "OPENCODE_API_KEY",
+    "timeoutMs": 5000,
+    "usageGuard": {
+      "enabled": true,
+      "pauseAtPercent": 85,
+      "pollIntervalMs": 300000
+    },
+    "breakers": {
+      "threshold": 5,
+      "cooldownMs": 3600000,
+      "quotaPauseMs": 300000
+    },
+    "roleProfile": {
+      "provider": "opencode-go",
+      "model": "gemini-4-argon",
+      "fallbackToMemoryLlm": true,
+      "endpoint": "",
+      "apiKey": "",
+      "apiKeyEnv": "",
+      "maxChars": 800,
+      "timeoutMs": 15000
+    },
+    "modules": {
+      "groupWake": {
+        "enabled": false,
+        "dryRun": true,
+        "model": "gemini-decision-1",
+        "fallbackModel": "jev-1.14",
+        "contextMessages": 10,
+        "ignoreConfidence": 0.78,
+        "includeImages": true,
+        "maxImages": 2,
+        "ignoreIdleLoneSticker": true
+      },
+      "memoryCurator": {
+        "enabled": false,
+        "dryRun": true,
+        "model": "jev-1.14",
+        "fallbackModel": "",
+        "skipAssistantOrigin": true,
+        "keepConfidence": 0.65
+      },
+      "stickerFilter": {
+        "enabled": false,
+        "dryRun": true,
+        "model": "gpt-6-luna-decision",
+        "fallbackModel": "gemini-decision-1",
+        "rejectConfidence": 0.85,
+        "maxStickerProb": 0.20,
+        "maxDimension": 512
+      }
+    }
   }
 }

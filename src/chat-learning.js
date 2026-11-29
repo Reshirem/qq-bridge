@@ -484,7 +484,7 @@ export const LEARNING_SYSTEM_PROMPT = [
   '只返回严格 JSON（每条占一行，不要输出解释文字）：\n{\n  "slang": [\n    {"content": "词", "evidenceIds": ["m1"], "confidence": 0.9, "meaning": "含义", "usage": "用法"}\n  ],\n  "stickers": [\n    {"id": "图片编号", "isSticker": true, "description": "画面和含义", "tags": ["开心"], "usage": "使用场景"}\n  ]\n}\n黑话最多30条，表情不超过输入图片数；标签最多5个；无结果返回空数组。',
 ].join('\n');
 
-export function createChatLearningWorker({ store, getConfig, hydrateBatch, prepareImages, analyze, afterBatch, log = () => {} }) {
+export function createChatLearningWorker({ store, getConfig, hydrateBatch, prepareImages, analyze, afterBatch, onComplete, log = () => {} }) {
   let running = null, controller = null;
   return {
     get running() { return Boolean(running); },
@@ -513,6 +513,7 @@ export function createChatLearningWorker({ store, getConfig, hydrateBatch, prepa
           usage = result.usage;
           signal.throwIfAborted();
           const outcome = store.complete(batch, result, images, config);
+          try { onComplete?.({ batch, result, images, outcome }); } catch {}
           log(`后台学习完成：${outcome.messages} 条消息，${outcome.words} 条黑话，${outcome.pictures} 张表情`);
           return outcome;
         } catch (error) {

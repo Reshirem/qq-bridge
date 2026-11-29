@@ -138,7 +138,7 @@ npm start
 
 同一面板下方的“运行时提示模板”维护桥接侧具体事件使用的文本：人格卡模板只负责格式化 persona 固定前缀内的动态卡片；QQ 来源提醒、休息到期/QQ 打断/异常恢复仍附加在对应会话消息中；长期记忆摘要只在新建或重建会话的首次提示中出现。这些模板保存在 `config.json` 的 `desktopAgent.promptTemplates`，保存后下一次提示词组装或对应事件即使用新内容。默认固定前缀包含人格卡变量；删除它后当前人格卡不会自动注入。若 DSH 报 `unknown prompt variable`，确认 preset 和新版 `qq-agent-presets` 已安装并重启 DSH。
 
-在 DSH 的「插件 → 网页搜索」中配置提供方和所需凭据。`desktop-agent` 预设加载 `tool-web` 插件并沿用其默认配置，自动注册 `web_search` 和 `web_fetch`；实际是否可用还取决于所选提供方的就绪状态。搜索把查询交给 DSH 当前选择的 `ctx.web` 搜索提供方并返回来源；抓取把指定 URL 交给当前抓取提供方读取正文。DSH 会附加对应的用法提示，并标明网页内容是不可信数据。这个配置不控制桥接自己的 `webSearch` / `web-search-safe`。预设变更后重启 DSH 并在桥接 WebUI「主会话」中重建全局会话；如果 DSH 选择 `http` 抓取提供方，它允许访问本机和内网地址，不受桥接 SSRF 防护约束。
+在 DSH 的「插件 → 网页搜索」中配置提供方和所需凭据。`desktop-agent` 预设加载 `tool-web` 插件并沿用其默认配置，自动注册 `web_search` 和 `web_fetch`；实际是否可用还取决于所选提供方的就绪状态。搜索把查询交给 DSH 当前选择的 `ctx.web` 搜索提供方并返回来源；抓取把指定 URL 交给当前抓取提供方读取正文。DSH 会附加对应的用法提示，并标明网页内容是不可信数据。这个配置不控制桥接自己的 `webSearch` / `web-search-safe`。预设变更后重启 DSH 并在桥接 WebUI「主会话」中重建全局会话；如果 DSH 选择 `http` 抓取提供方，它直接发起网络请求，不经过桥接 `safeFetchBuffer`。
 
 ## 验证
 

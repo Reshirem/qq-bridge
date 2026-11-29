@@ -185,4 +185,10 @@ test('stdio memory_replace validates inputs and forwards single and multi-ID wri
   }
   const response = await post('memory/replace', { memoryIds: ['a', 'b'], content: 'console edit' });
   assert.deepEqual((await response.json()).result.replacedIds, ['a', 'b']);
+
+  const remoteGw = createAMemorixGateway({ enabled: true, baseUrl: 'http://192.168.1.50:8080/', namespace: 'fixture', apiKey: 'fixture' });
+  assert.equal(remoteGw.status().baseUrl, 'http://192.168.1.50:8080');
+  assert.equal(remoteGw.status().error, null);
+  const ftpGw = createAMemorixGateway({ enabled: true, baseUrl: 'ftp://192.168.1.50:8080', namespace: 'fixture', apiKey: 'fixture' });
+  assert.match(ftpGw.status().error, /HTTP/);
 });
