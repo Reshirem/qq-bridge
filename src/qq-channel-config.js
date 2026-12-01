@@ -22,7 +22,7 @@ const defaults = {
     coldCooldownMs: 20 * 60_000,
   },
   send: { delayPerCharMs: 20 },
-  feedback: { maxLength: 500 },
+  feedback: { maxLength: 1000 },
   sticker: { syncEnabled: true, syncTtlMs: 60000, maxListCount: 100 },
 };
 

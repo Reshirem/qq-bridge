@@ -126,6 +126,7 @@ function errorText(value, fallback) {
 // 只把模型定位和判断清晰度所需的字段带入文本，不展开缓存路径、URL 或图像字节。
 function imageMetadataText(image) {
   const metadata = {};
+  if (image?.kind === 'sticker') metadata.kind = 'sticker';
   if (typeof image?.imageRef === 'string' && image.imageRef) metadata.imageRef = image.imageRef;
   if (['preview', 'original', 'reencoded', 'crop'].includes(image?.representation)) {
     metadata.representation = image.representation;
@@ -137,7 +138,11 @@ function imageMetadataText(image) {
   for (const field of ['originalAvailable', 'canFetchOriginal']) {
     if (typeof image?.[field] === 'boolean') metadata[field] = image[field];
   }
-  return Object.keys(metadata).length ? `\n媒体信息：${serializeModelData(metadata)}\n以上尺寸与形态指桥接输出；DSH/模型服务可能再次缩放，细节不足请从原图裁剪更小区域。` : '';
+  if (!Object.keys(metadata).length) return '';
+  const tail = metadata.representation === 'crop'
+    ? '以上尺寸与形态指原图局部裁剪；若仍模糊则原图信息本身不足，请直接如实说明看不清，勿反复微调坐标重裁。'
+    : '以上尺寸与形态指桥接输出；DSH/模型服务可能再次缩放，需核对小字时可从原图裁剪核对（1～2 轮仍不清直接如实说明）。';
+  return `\n媒体信息：${serializeModelData(metadata)}\n${tail}`;
 }
 
 function videoMetadataText(video) {
@@ -677,17 +682,25 @@ if (cfg.socialV2?.tools?.groupInvites !== false) {
 
 server.tool(
   'qq_report_feedback',
-  '向控制台/管理端反馈 AI 遇到的问题、困惑或需要管理员介入的情况。',
+  '给号主/开发者留言的成长与反馈信箱（显示在控制台）。优先记录真正有价值的进步想法：想往什么方向成长或变成什么样（growth）、聊天/上网/用电脑时真心想要的新功能或能力（feature）、反复影响体验的明显卡点（experience），或确实需要介入的持续故障（issue）。单次偶发小报错、某张图没看清、群里怪消息等无关紧要的琐事不要发；没有真实念头时不必硬发。冒出真实想法时当场记下，不要留到以后再说。',
   {
-    key: z.string().describe('目标 QQ 会话 key，格式 group:群号 或 private:QQ号'),
-    level: z.enum(['info', 'warning', 'error']).optional().describe('反馈级别，默认 info'),
-    message: z.string().describe('反馈内容')
+    category: z.enum(['growth', 'feature', 'experience', 'issue']).describe('分类：growth=想成为的样子/成长方向，feature=想要的新功能/能力，experience=反复卡手的体验短板，issue=确实需要介入的持续故障'),
+    title: z.string().optional().describe('一句话概括这个想法或愿望（建议 30 字内，便于号主一眼看清）'),
+    message: z.string().describe('具体内容：写清起因或触发场景、你为什么想要、期待变成什么样'),
+    key: z.string().optional().describe('可选来源：关联具体聊天时填 group:群号 或 private:QQ号；自身成长或全局功能愿望可省略（默认 self）'),
+    level: z.enum(['info', 'warning', 'error']).optional().describe('可选级别，默认 info；仅持续异常或故障时用 warning/error'),
   },
-  async ({ key, level, message }) => {
+  async ({ category, title, message, key, level }) => {
     try {
       const data = await agentApi('/api/socialV2/feedback', {
         method: 'POST',
-        body: JSON.stringify({ key, level, message }),
+        body: JSON.stringify({
+          ...(key ? { key } : {}),
+          category,
+          ...(title ? { title } : {}),
+          level,
+          message,
+        }),
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -770,7 +783,8 @@ if (cfg.socialV2?.tools?.getImages !== false) {
         const textParts = [];
         for (const img of images) {
           const kindLabel = img.kind === 'face' ? '表情'
-            : (img.kind === 'video' ? '视频' : (img.kind === 'cardCover' ? '卡片封面' : '图片'));
+            : (img.kind === 'sticker' ? '表情包'
+              : (img.kind === 'video' ? '视频' : (img.kind === 'cardCover' ? '卡片封面' : '图片')));
           const metaSuffix = img.kind === 'video' ? videoMetadataText(img) : imageMetadataText(img);
           const videoSheets = img.kind === 'video' && Array.isArray(img.sheets)
             ? img.sheets.filter(s => s?.data && s?.mimeType)
@@ -802,7 +816,7 @@ if (cfg.socialV2?.tools?.getImages !== false) {
 if (cfg.socialV2?.tools?.getImages !== false || cfg.socialV2?.tools?.getForwardMsg !== false) {
   server.tool(
     'qq_get_image_detail',
-    '按图片工具返回的 imageRef 查看同一 QQ 来源中的单张图片，quality 默认 original，可选 preview。originalAvailable 表示原图已缓存，canFetchOriginal 表示可尝试从 QQ 补取；失败时如实说明，不以预览冒充原图。读小字、核对数字或预览看不清时主动请求原图；需要局部细节时可提供 crop，从原图裁剪后返回。crop 仅支持 quality=original，x/y/width/height 为完整图像中 0..1 的归一化坐标（左上为原点，宽高须大于0且区域不得越界）。返回的 representation 和尺寸描述桥接输出的预览、原图、重编码图或裁剪区域；DSH/模型服务可能再次缩放或重编码，大图细节仍不清楚时用更小的 crop 继续核对。裁剪/缩放不代表已读完整原图。',
+    '按图片工具返回的 imageRef 查看同一 QQ 来源中的单张图片，quality 默认 original，可选 preview。originalAvailable 表示原图已缓存，canFetchOriginal 表示可尝试从 QQ 补取；失败时如实说明，不以预览冒充原图。读小字、核对数字或预览看不清时可请求原图或提供 crop 从原图局部裁剪。crop 仅支持 quality=original，x/y/width/height 为完整图像中 0..1 的归一化坐标（左上为原点，宽高须大于0且区域不得越界）。返回的 representation 和尺寸描述桥接输出的预览、原图、重编码图或裁剪区域；DSH/模型服务可能再次缩放或重编码。同一张图原图加局部裁剪核对 1～2 轮后若仍模糊或被遮挡，说明原图清晰度本身不足，直接如实说明看不清即可，勿反复微调坐标重裁。裁剪/缩放不代表已读完整原图。',
     {
       key: z.string().describe('图片所属 QQ 会话 key，须与取得 imageRef 时的来源一致'),
       imageRef: z.string().trim().min(1).describe('完整复制图片结果中的 imageRef，不使用本地路径、URL 或猜测图片标识'),
@@ -828,9 +842,12 @@ if (cfg.socialV2?.tools?.getImages !== false || cfg.socialV2?.tools?.getForwardM
         if (images.length !== 1) throw new Error(data?.note || '未返回指定的单张图片');
         const img = images[0];
         const available = Boolean(img?.data && img?.mimeType);
+        const detailLabel = img?.kind === 'face' ? '表情'
+          : (img?.kind === 'sticker' ? '表情包'
+            : (img?.kind === 'cardCover' ? '卡片封面' : '图片'));
         const content = [{
           type: 'text',
-          text: `[${img?.kind === 'face' ? '表情' : (img?.kind === 'cardCover' ? '卡片封面' : '图片')}${img?.index ?? ''}${img?.text ? ' ' + img.text : available ? '' : '（获取失败）'}]${imageMetadataText(img)}`,
+          text: `[${detailLabel}${img?.index ?? ''}${img?.text ? ' ' + img.text : available ? '' : '（获取失败）'}]${imageMetadataText(img)}`,
         }];
         if (available) content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
         return { content, ...(available ? {} : { isError: true }) };
@@ -1084,7 +1101,8 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
             });
             const mediaImages = Array.isArray(mediaRes?.images) ? mediaRes.images : [];
             for (const img of mediaImages) {
-              const label = img?.kind === 'cardCover' ? '转发内卡片封面' : '转发内图片';
+              const label = img?.kind === 'cardCover' ? '转发内卡片封面'
+                : (img?.kind === 'sticker' ? '转发内表情包' : '转发内图片');
               if (img?.data && img?.mimeType) {
                 content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
                 imageTexts.push(`[${label}${img.index != null ? ' ' + img.index : ''}${img.text ? ' ' + img.text : ''}]${imageMetadataText(img)}`);

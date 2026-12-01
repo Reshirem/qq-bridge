@@ -124,7 +124,7 @@ export function registerMemoryTools(register, organizerMode) {
 
   register(
     'memory_save',
-    '将值得长期保留的信息写入共享记忆。只有模型自己读到 QQ 内容并判断有保存价值后才标记 origin=qq；数字角色自身的经历、发现和未完成事项使用现有数据标记 origin=assistant。标明来源，不把未经核实的他人说法写成已验证事实。批处理重试时可复用 externalId 去重；明确更正旧记忆时，可用 supersedes 记录被更正的 memoryId 以保留追溯关系。',
+    '将值得长期保留的信息写入共享记忆。典型时机：对方说出稳定的喜好、近况或身份信息，双方做出约定或你答应了某事，认识了新的人，或你刚搞懂一个新知识点——趁上下文清楚当回合就存（先 memory_search 查同题旧记录，已有则改用 memory_replace 合并）；临时寒暄与玩笑不存。只有模型自己读到 QQ 内容并判断有保存价值后才标记 origin=qq；数字角色自身的经历、发现和未完成事项使用现有数据标记 origin=assistant。标明来源，不把未经核实的他人说法写成已验证事实。批处理重试时可复用 externalId 去重；明确更正旧记忆时，可用 supersedes 记录被更正的 memoryId 以保留追溯关系。',
     {
       ...memoryFields,
       origin: z.enum(['qq', 'assistant']).default('assistant').describe('来源类别：qq 或 assistant'),

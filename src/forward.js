@@ -43,7 +43,15 @@ function segmentText(seg) {
     case 'text': return String(d.text ?? '');
     case 'at': return d.qq === 'all' ? '@全体成员' : `@${d.qq ?? ''}`;
     case 'face': return `[表情${d.id ?? ''}]`;
-    case 'image': return '[图片]';
+    case 'mface': {
+      const summary = String(d.summary ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim().slice(0, 30);
+      return summary ? `[表情包:${summary}]` : '[表情包]';
+    }
+    case 'image': {
+      const subType = String(d.sub_type ?? d.subType ?? '');
+      const emojiId = String(d.emoji_id ?? d.emojiId ?? '').trim();
+      return subType === '1' || emojiId ? '[表情包]' : '[图片]';
+    }
     case 'video': return '[视频]';
     case 'file': return `[文件${d.name ?? ''}]`;
     case 'reply': return '[引用]';
@@ -152,7 +160,7 @@ function segmentMedia(seg) {
     const emojiId = String(d.emoji_id ?? d.emojiId ?? '');
     const subType = String(d.sub_type ?? d.subType ?? (seg.type === 'mface' ? '1' : ''));
     if (file || url || emojiId) return {
-      kind: subType === '1' ? 'sticker' : 'image', file: file || undefined, url: url || undefined,
+      kind: subType === '1' || Boolean(emojiId) ? 'sticker' : 'image', file: file || undefined, url: url || undefined,
       ...(subType ? { subType } : {}),
       ...(emojiId ? { emojiId, emojiPackageId: String(d.emoji_package_id ?? d.emojiPackageId ?? '') } : {}),
       ...(d.nativeForwardId ? {nativeForwardId: String(d.nativeForwardId), nativeMessageId: String(d.nativeMessageId ?? '')} : {}),

@@ -1,6 +1,13 @@
 import { openNativeReminders } from './native-reminders.js';
 import { NativeQQ } from './native-qq.js';
 import { qqChannelConfig } from './qq-channel-config.js';
+import {
+  FEEDBACK_DEFAULT_MAX_LENGTH,
+  buildFeedbackEntry,
+  isValidFeedbackStatus,
+  normalizeFeedbackStatus,
+  normalizeStoredFeedbackEntry,
+} from './feedback.js';
 // DSH 全局自主数字角色运行时与桌面 QQ 独立通道桥接。
 //
 // 链路：
@@ -1102,7 +1109,18 @@ async function segmentsToText(segments, options = {}) {
       case 'face': out.push(`[表情${d.id ?? ''}]`); break;
       // 市场表情（mface）在部分网关实现里出现：有 summary 就用它，别让模型只看到 "[mface]"。
       case 'mface': out.push(`[表情${d.summary ? `:${d.summary}` : ''}]`); break;
-      case 'image': out.push('[图片]'); break;
+      case 'image': {
+        const subType = (d.sub_type ?? d.subType) != null ? String(d.sub_type ?? d.subType) : '';
+        const emojiId = String(d.emoji_id ?? d.emojiId ?? '').trim();
+        if (subType === '1' || emojiId) {
+          const summary = sanitizeMediaSummary(d.summary, 30).replace(/^\[(.*)\]$/, '$1').trim();
+          const cleanSummary = summary && !/^(动画表情|表情|表情包|图片)$/.test(summary) ? summary : '';
+          out.push(cleanSummary ? `[表情包:${cleanSummary}]` : '[表情包]');
+        } else {
+          out.push('[图片]');
+        }
+        break;
+      }
       case 'video': out.push('[视频]'); break;
       case 'file': out.push(`[文件${d.name ?? ''}]`); break;
       case 'reply': {
@@ -3684,7 +3702,14 @@ async function main() {
         }
         // Pausing QQ attention signals does not revoke the global agent's ability to use QQ tools.
         // These remain console-only administrative endpoints.
-        const adminOnlyV2Paths = ['/api/socialV2/config', '/api/socialV2/reset', '/api/socialV2/states'];
+        const adminOnlyV2Paths = [
+          '/api/socialV2/config',
+          '/api/socialV2/reset',
+          '/api/socialV2/states',
+          '/api/socialV2/feedback-clear',
+          '/api/socialV2/feedback-delete',
+          '/api/socialV2/feedback-status',
+        ];
         if (req.headers['x-agent-token'] && (adminOnlyV2Paths.includes(url.pathname) || (url.pathname === '/api/socialV2/feedback' && req.method === 'GET') || (url.pathname === '/api/socialV2/tool-log' && req.method === 'GET'))) {
           sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
           return;
@@ -6517,7 +6542,7 @@ async function main() {
         }
         // ── 反馈 / 自己消息 / 消息详情 / 活跃成员 ────────────────────────────
         if (req.method === 'GET' && url.pathname === '/api/socialV2/feedback') {
-          sendJson({ ok: true, entries: readFeedbackEntries() });
+          sendJson({ ok: true, entries: readFeedbackEntries().map(normalizeStoredFeedbackEntry) });
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/socialV2/feedback-clear') {
@@ -6527,17 +6552,56 @@ async function main() {
           sendJson({ ok: true });
           return;
         }
+        if (req.method === 'POST' && url.pathname === '/api/socialV2/feedback-delete') {
+          if (req.headers['x-agent-token']) { sendJson({ ok: false, error: '该接口仅控制台可用' }, 403); return; }
+          const body = await readBody();
+          const id = String(body.id ?? '').trim();
+          if (!id) { sendJson({ ok: false, error: 'id 不能为空' }, 400); return; }
+          const list = readFeedbackEntries();
+          const next = list.filter((item) => String(item?.id ?? '').trim() !== id);
+          if (next.length === list.length) { sendJson({ ok: false, error: '未找到对应反馈记录' }, 404); return; }
+          atomicWriteJson(FEEDBACK_FILE, next);
+          log(`控制台：删除 AI 反馈 ${id}`);
+          sendJson({ ok: true, id, remaining: next.length });
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/api/socialV2/feedback-status') {
+          if (req.headers['x-agent-token']) { sendJson({ ok: false, error: '该接口仅控制台可用' }, 403); return; }
+          const body = await readBody();
+          const id = String(body.id ?? '').trim();
+          const rawStatus = String(body.status ?? '').trim();
+          if (!id) { sendJson({ ok: false, error: 'id 不能为空' }, 400); return; }
+          if (!isValidFeedbackStatus(rawStatus)) { sendJson({ ok: false, error: '无效的反馈状态（仅支持 open / planned / done）' }, 400); return; }
+          const nextStatus = normalizeFeedbackStatus(rawStatus);
+          const list = readFeedbackEntries();
+          const idx = list.findIndex((item) => String(item?.id ?? '').trim() === id);
+          if (idx === -1) { sendJson({ ok: false, error: '未找到对应反馈记录' }, 404); return; }
+          const updated = normalizeStoredFeedbackEntry({ ...list[idx], status: nextStatus });
+          list[idx] = updated;
+          atomicWriteJson(FEEDBACK_FILE, list);
+          log(`控制台：更新 AI 反馈状态 ${id} -> ${nextStatus}`);
+          sendJson({ ok: true, entry: updated });
+          return;
+        }
         if (req.method === 'POST' && url.pathname === '/api/socialV2/feedback') {
           const body = await readBody();
-          const key = String(body.key ?? '').trim();
-          const level = body.level === 'warning' || body.level === 'error' ? body.level : 'info';
-          const rawMessage = String(body.message ?? '').trim();
-          if (!key || !rawMessage) { sendJson({ ok: false, error: 'key 和 message 不能为空' }, 400); return; }
-          if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
-          if (req.headers['x-agent-token'] && !v2SessionAllowed(key, req.headers["x-agent-token"])) { sendJson({ ok: false, error: '目标未通过白名单/拒绝名单策略' }, 403); return; }
+          const maxLength = Math.max(1, Number(cfg.socialV2?.feedback?.maxLength) || FEEDBACK_DEFAULT_MAX_LENGTH);
+          const built = buildFeedbackEntry({
+            key: body.key,
+            category: body.category,
+            level: body.level,
+            title: body.title,
+            message: body.message,
+            maxLength,
+            redact: redactSensitiveText,
+          });
+          if (!built.ok) { sendJson({ ok: false, error: built.error }, 400); return; }
+          const { entry, isQQKey } = built;
+          if (req.headers['x-agent-token'] && !agentTokenOk(entry.key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
+          if (req.headers['x-agent-token'] && isQQKey && !v2SessionAllowed(entry.key, req.headers["x-agent-token"])) { sendJson({ ok: false, error: '目标未通过白名单/拒绝名单策略' }, 403); return; }
           // 反馈限频：防止持有会话 token 的调用方刷磁盘/日志。
           const fNow = Date.now();
-          const fTimes = feedbackTimes.get(key) || [];
+          const fTimes = feedbackTimes.get(entry.key) || [];
           const fRecentMinute = fTimes.filter((t) => fNow - t < 60000).length;
           const fRecentHour = fTimes.filter((t) => fNow - t < 3600000).length;
           if (fRecentMinute >= 5 || fRecentHour >= 20) {
@@ -6545,13 +6609,12 @@ async function main() {
             return;
           }
           fTimes.push(fNow);
-          feedbackTimes.set(key, fTimes.slice(-100));
-          const maxLength = Math.max(1, Number(cfg.socialV2?.feedback?.maxLength) || 500);
-          const message = truncateText(rawMessage, maxLength);
-          appendFeedbackEntry({ id: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8), key, level, message, time: new Date().toISOString() });
-          log(`[autonomous] AI 反馈 (${key}) [${level}]: ${message.slice(0, 80)}`);
-          appendActivity(`${key} [autonomous] AI 反馈 [${level}]：${message.slice(0, 80)}`);
-          sendJson({ ok: true, key, level, message });
+          feedbackTimes.set(entry.key, fTimes.slice(-100));
+          appendFeedbackEntry(entry);
+          const summaryHead = entry.title ? `${entry.title} — ${entry.message}` : entry.message;
+          log(`[autonomous] AI 反馈 (${entry.key}) [${entry.category}/${entry.level}]: ${summaryHead.slice(0, 80)}`);
+          appendActivity(`${entry.key} [autonomous] AI 反馈 [${entry.category}/${entry.level}]：${summaryHead.slice(0, 80)}`);
+          sendJson({ ok: true, id: entry.id, key: entry.key, category: entry.category, level: entry.level, ...(entry.title ? { title: entry.title } : {}), message: entry.message, status: entry.status });
           return;
         }
         if (req.method === 'GET' && url.pathname === '/api/socialV2/my-recent') {
@@ -8087,8 +8150,8 @@ async function main() {
       } else {
         const img = await fetchOneBotImage(media, sourceContext);
         if (account !== String(selfUserId || '')) throw Error('QQ 账号已变化，请重新读取图片');
-        const kind = media.kind === 'sticker' || String(media.subType || '') === '1' ? 'sticker' : 'image';
-        const noun = kind === 'sticker' ? '表情' : '图片';
+        const kind = media.kind === 'sticker' || Boolean(media.emojiId) || String(media.subType || '') === '1' ? 'sticker' : 'image';
+        const noun = kind === 'sticker' ? '表情包' : '图片';
         const base = {
           index:messageContext.detailIndex || index,
           kind,
@@ -10615,7 +10678,8 @@ async function main() {
   function appendFeedbackEntry(entry) {
     const safeEntry = {
       ...entry,
-      ...(typeof entry?.message === 'string' ? { message: redactSensitiveText(entry.message) } : {})
+      ...(typeof entry?.title === 'string' && entry.title ? { title: redactSensitiveText(entry.title) } : {}),
+      ...(typeof entry?.message === 'string' ? { message: redactSensitiveText(entry.message) } : {}),
     };
     const list = readFeedbackEntries();
     list.push(safeEntry);

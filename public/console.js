@@ -1786,16 +1786,106 @@ document.getElementById('v2ResetBtn').addEventListener('click', async event => {
     await refreshQQDashboard();
   } catch (error) { msg.textContent = error.message; }
 });
+let qqFeedbackEntries = [];
+const FEEDBACK_CATEGORY_META = {
+  growth: { label: '成长方向', cls: 'pill g' },
+  feature: { label: '功能愿望', cls: 'pill b' },
+  experience: { label: '体验卡点', cls: 'pill w' },
+  issue: { label: '异常故障', cls: 'pill' },
+};
+const FEEDBACK_STATUS_META = {
+  open: { label: '待看', cls: 'pill' },
+  planned: { label: '已采纳', cls: 'pill b' },
+  done: { label: '已实现', cls: 'pill g' },
+};
+function renderQQFeedback() {
+  const box = document.getElementById('v2FeedbackOutput');
+  const catFilter = document.getElementById('v2FeedbackCategoryFilter')?.value || '';
+  const statusFilter = document.getElementById('v2FeedbackStatusFilter')?.value || '';
+  const filtered = qqFeedbackEntries.slice().reverse().filter(entry => {
+    const category = entry.category || 'issue';
+    const status = entry.status || 'open';
+    if (catFilter && category !== catFilter) return false;
+    if (statusFilter && status !== statusFilter) return false;
+    return true;
+  });
+  if (!filtered.length) {
+    box.innerHTML = qqFeedbackEntries.length
+      ? '<p class="meta">当前筛选条件下暂无反馈。</p>'
+      : '<p class="meta">暂无角色主动反馈。</p>';
+    return;
+  }
+  box.innerHTML = filtered.map(entry => {
+    const category = entry.category || 'issue';
+    const status = entry.status || 'open';
+    const catMeta = FEEDBACK_CATEGORY_META[category] || FEEDBACK_CATEGORY_META.issue;
+    const statusMeta = FEEDBACK_STATUS_META[status] || FEEDBACK_STATUS_META.open;
+    const levelBadge = entry.level === 'error'
+      ? '<strong class="err">错误</strong>'
+      : (entry.level === 'warning' ? '<span class="pill w">提醒</span>' : '');
+    const sourceLabel = !entry.key || entry.key === 'self' ? '自身 / 全局' : entry.key;
+    const titleHtml = entry.title ? `<div class="feedback-title">${esc(entry.title)}</div>` : '';
+    const id = String(entry.id || '').trim();
+    const actionsHtml = id
+      ? `<div class="feedback-actions"><select data-feedback-status="${esc(id)}" aria-label="更改反馈状态"><option value="open"${status === 'open' ? ' selected' : ''}>待看</option><option value="planned"${status === 'planned' ? ' selected' : ''}>已采纳</option><option value="done"${status === 'done' ? ' selected' : ''}>已实现</option></select><button type="button" class="small danger" data-feedback-delete="${esc(id)}">删除</button></div>`
+      : '';
+    return `<div class="knowledge-record feedback-record${status === 'done' ? ' is-done' : ''}"><div class="feedback-head"><span class="feedback-tags"><span class="${catMeta.cls}">${catMeta.label}</span>${levelBadge}<span class="${statusMeta.cls}">${statusMeta.label}</span></span><small>${esc(entry.time ? new Date(entry.time).toLocaleString() : '')} · ${esc(sourceLabel)}</small></div>${titleHtml}<p class="feedback-message">${esc(entry.message)}</p>${actionsHtml}</div>`;
+  }).join('');
+}
 async function loadQQFeedback() {
   const box = document.getElementById('v2FeedbackOutput');
   try {
     const { entries } = await consoleApiResult('/api/socialV2/feedback');
-    box.innerHTML = entries.slice().reverse().map(entry => {
-      const level = { error: '错误', warning: '提醒', info: '信息' }[entry.level] || '信息';
-      return '<div class="knowledge-record"><strong class="' + (entry.level === 'error' ? 'err' : '') + '">' + level + '</strong> <small>' + esc(entry.time ? new Date(entry.time).toLocaleString() : '') + ' · ' + esc(entry.key) + '</small><p>' + esc(entry.message) + '</p></div>';
-    }).join('') || '<p class="meta">暂无角色主动反馈。</p>';
+    qqFeedbackEntries = Array.isArray(entries) ? entries : [];
+    renderQQFeedback();
   } catch (error) { box.textContent = error.message; }
 }
+document.getElementById('v2FeedbackCategoryFilter').addEventListener('change', renderQQFeedback);
+document.getElementById('v2FeedbackStatusFilter').addEventListener('change', renderQQFeedback);
+document.getElementById('v2FeedbackOutput').addEventListener('change', async (event) => {
+  const select = event.target.closest('select[data-feedback-status]');
+  if (!select) return;
+  const id = select.dataset.feedbackStatus;
+  const status = select.value;
+  const msg = document.getElementById('v2FeedbackMsg');
+  select.disabled = true;
+  try {
+    const r = await api('/api/socialV2/feedback-status', 'POST', { id, status });
+    if (r.ok && r.entry) {
+      qqFeedbackEntries = qqFeedbackEntries.map(item => String(item.id || '') === id ? r.entry : item);
+      renderQQFeedback();
+      msg.textContent = '✅ 已更新状态';
+      msg.className = 'meta ok';
+    } else {
+      msg.textContent = '❌ ' + (r.error || '更新失败');
+      msg.className = 'meta err';
+      await loadQQFeedback();
+    }
+  } finally {
+    select.disabled = false;
+  }
+});
+document.getElementById('v2FeedbackOutput').addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-feedback-delete]');
+  if (!btn) return;
+  const id = btn.dataset.feedbackDelete;
+  const msg = document.getElementById('v2FeedbackMsg');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/socialV2/feedback-delete', 'POST', { id });
+    if (r.ok) {
+      qqFeedbackEntries = qqFeedbackEntries.filter(item => String(item.id || '') !== id);
+      renderQQFeedback();
+      msg.textContent = '✅ 已删除';
+      msg.className = 'meta ok';
+    } else {
+      msg.textContent = '❌ ' + (r.error || '删除失败');
+      msg.className = 'meta err';
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
 document.getElementById('v2FeedbackLoad').addEventListener('click', loadQQFeedback);
 document.getElementById('v2FeedbackClear').addEventListener('click', async () => {
   if (!confirm('确定清空全部 AI 反馈？')) return;
@@ -1803,7 +1893,7 @@ document.getElementById('v2FeedbackClear').addEventListener('click', async () =>
   const msg = document.getElementById('v2FeedbackMsg');
   msg.textContent = r.ok ? '✅ 已清空' : ('❌ ' + (r.error || '失败'));
   msg.className = r.ok ? 'meta ok' : 'meta err';
-  if (r.ok) document.getElementById('v2FeedbackOutput').textContent = '（空）';
+  if (r.ok) { qqFeedbackEntries = []; renderQQFeedback(); }
 });
 document.getElementById('v2ToolLogLoad').addEventListener('click', loadV2ToolLog);
 document.getElementById('v2ToolLogClear').addEventListener('click', async () => {

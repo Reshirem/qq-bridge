@@ -632,3 +632,70 @@ test('qq_get_message_images, qq_get_image_detail, and qq_get_forward_msg label c
   assert.doesNotMatch(jsonText, /should-not-forward\.jpg/);
   assert.match(jsonText, /"url":"https:\/\/b23\.tv\/x"/);
 });
+
+test('qq_get_message_images, qq_get_image_detail, and qq_get_forward_msg label stickers distinctly from ordinary images', async () => {
+  const sampleBase64 = Buffer.from('webp-sticker').toString('base64');
+  const stickerRef = 'qqimg:sticker-ref-1';
+  const stickerImg = {
+    index: 1, kind: 'sticker', imageRef: stickerRef, mimeType: 'image/webp', data: sampleBase64,
+    representation: 'preview', width: 240, height: 240, originalWidth: 240, originalHeight: 240,
+    originalAvailable: true, canFetchOriginal: true,
+  };
+  const callTool = loadQQTools(async (url) => {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.pathname === '/api/images/message') {
+      return Response.json({ ok: true, images: [stickerImg] });
+    }
+    if (parsedUrl.pathname === '/api/socialV2/image-detail') {
+      return Response.json({ ok: true, images: [{ ...stickerImg, representation: 'original' }] });
+    }
+    if (parsedUrl.pathname === '/api/socialV2/forward-message') {
+      return Response.json({
+        ok: true,
+        total: 1,
+        messages: [{
+          sender: '用户A',
+          messageId: '201',
+          text: '[表情包]',
+          media: [{ kind: 'sticker', file: 'c'.repeat(32), subType: '1', nativeForwardId: 'native:777', nativeMessageId: '201' }],
+          nestedForwardIds: [],
+        }],
+      });
+    }
+    if (parsedUrl.pathname === '/api/socialV2/forward-media') {
+      return Response.json({ ok: true, images: [stickerImg] });
+    }
+    return Response.json({ ok: true });
+  });
+
+  const msgImg = await callTool('qq_get_message_images', { key: 'private:2875726738', messageId: 'id:201' });
+  assert.match(msgImg.content[0].text, /\[表情包1\]/);
+  assert.equal(imageMetadata(msgImg)[0].kind, 'sticker');
+
+  const detail = await callTool('qq_get_image_detail', { key: 'private:2875726738', imageRef: stickerRef });
+  assert.match(detail.content[0].text, /^\[表情包1\]/);
+  assert.equal(imageMetadata(detail)[0].kind, 'sticker');
+
+  const fwd = await callTool('qq_get_forward_msg', { key: 'private:2875726738', id: 'native:777' });
+  assert.match(fwd.content[0].text, /\[转发内表情包 1\]/);
+  assert.equal(imageMetadata(fwd)[0].kind, 'sticker');
+});
+
+test('qq_get_image_detail stops nudging smaller crops once representation is already crop', async () => {
+  const sampleBase64 = Buffer.from('cropped-jpeg').toString('base64');
+  const callTool = loadQQTools(async () => Response.json({
+    ok: true,
+    images: [{
+      index: 1, kind: 'image', imageRef: 'qqimg:crop-ref-1', mimeType: 'image/jpeg', data: sampleBase64,
+      representation: 'crop', width: 220, height: 90, originalWidth: 1920, originalHeight: 1080,
+      originalAvailable: true, canFetchOriginal: true,
+    }],
+  }));
+  const cropped = await callTool('qq_get_image_detail', {
+    key: 'group:123',
+    imageRef: 'qqimg:crop-ref-1',
+    crop: { x: 0.5, y: 0.2, width: 0.2, height: 0.1 },
+  });
+  assert.match(cropped.content[0].text, /勿反复微调坐标重裁/);
+  assert.doesNotMatch(cropped.content[0].text, /请从原图裁剪更小区域/);
+});

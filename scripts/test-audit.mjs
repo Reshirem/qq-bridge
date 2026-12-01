@@ -13,7 +13,7 @@ const tests = [
   'test-image-references.mjs', 'test-image-detail-routes.mjs', 'test-media-detail.mjs', 'test-media-video.mjs', 'test-native-image-quality.mjs',
   'test-chat-learning.mjs', 'test-access.mjs',
   'test-memory-curator.mjs', 'test-memory-consolidation.mjs', 'test-memory-organizer.mjs',
-  'test-autonomy-policy.mjs', 'test-decision.mjs', 'test-dsh-modules.mjs', 'test-audit-bridge.mjs', 'test-a-memorix-readonly.mjs', 'test-audit-protocol.mjs', 'test-audit-protocol-helpers.mjs',
+  'test-autonomy-policy.mjs', 'test-feedback.mjs', 'test-decision.mjs', 'test-dsh-modules.mjs', 'test-audit-bridge.mjs', 'test-a-memorix-readonly.mjs', 'test-audit-protocol.mjs', 'test-audit-protocol-helpers.mjs',
   'test-audit-security.mjs', 'test-audit-security-mcp.mjs',
   'test-audit-setup.mjs', 'test-audit-setup-guards.mjs',
   // DSH inbox 投影解析用于停止唯一全局 desktop-agent 前清理其排队工作。

@@ -870,8 +870,25 @@
   <div id="v2ToolLogOutput" class="tool-log-table"></div>
 </section>
 <section data-page="operations" hidden class="card span-all">
-  <h2>角色主动反馈</h2><p class="meta">角色主动报告的困惑和需要协助的事项显示在这里。错误级反馈会标红。</p>
-  <div class="row"><button id="v2FeedbackLoad" class="small">刷新反馈</button><button id="v2FeedbackClear" class="small danger">清空反馈</button><span id="v2FeedbackMsg" class="meta" role="status"></span></div>
+  <h2>角色成长与主动反馈</h2><p class="meta">角色主动留下的成长想法、功能愿望、体验卡点与异常报告显示在这里，可按分类和进度筛选或单条管理。</p>
+  <div class="row knowledge-filters">
+    <select id="v2FeedbackCategoryFilter" aria-label="按分类筛选反馈">
+      <option value="">全部分类</option>
+      <option value="growth">成长方向</option>
+      <option value="feature">功能愿望</option>
+      <option value="experience">体验卡点</option>
+      <option value="issue">异常故障</option>
+    </select>
+    <select id="v2FeedbackStatusFilter" aria-label="按状态筛选反馈">
+      <option value="">全部状态</option>
+      <option value="open">待看</option>
+      <option value="planned">已采纳</option>
+      <option value="done">已实现</option>
+    </select>
+    <button id="v2FeedbackLoad" class="small">刷新反馈</button>
+    <button id="v2FeedbackClear" class="small danger">清空反馈</button>
+    <span id="v2FeedbackMsg" class="meta" role="status"></span>
+  </div>
   <div id="v2FeedbackOutput" class="knowledge-list"></div>
   <details class="settings-group"><summary>反馈设置</summary><form id="qqFeedbackForm"><fieldset disabled>
     <label>一条反馈最多保留字符数<input type="number" name="maxLength" min="1" required></label>

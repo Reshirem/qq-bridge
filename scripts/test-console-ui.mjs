@@ -354,6 +354,15 @@ try {
   assert.match(await page.locator('#v2ToolLogOutput').innerText(), /消息定位已失效/);
   assert.doesNotMatch(await page.locator('#v2ToolLogOutput').innerText(), /qq_get_unread_messages/);
   assert.match(await page.locator('#v2FeedbackOutput .err').innerText(), /错误/);
+  assert.match(await page.locator('#v2FeedbackOutput').innerText(), /成长方向/);
+  await page.locator('#v2FeedbackCategoryFilter').selectOption('growth');
+  assert.doesNotMatch(await page.locator('#v2FeedbackOutput').innerText(), /离线演示错误/);
+  await page.locator('#v2FeedbackOutput select[data-feedback-status="fb-demo-2"]').selectOption('planned');
+  await page.waitForFunction(() => document.getElementById('v2FeedbackMsg').textContent.includes('已更新状态'));
+  await page.locator('#v2FeedbackCategoryFilter').selectOption('');
+  await page.locator('#v2FeedbackOutput button[data-feedback-delete="fb-demo-2"]').click();
+  await page.waitForFunction(() => document.getElementById('v2FeedbackMsg').textContent.includes('已删除'));
+  assert.doesNotMatch(await page.locator('#v2FeedbackOutput').innerText(), /想练得更会接梗/);
   await openPage('maintenance');
   await page.locator('#section-test-send summary').click();
   await page.locator('#wlGroups').fill('123456789, 555');

@@ -100,6 +100,9 @@ await test('extractMediaFromSegments 保留表情包字段（image / mface / fac
     assert.equal(media[3].subType, '1');
 
     assert.equal(await h.segmentsToText([{ type: 'mface', data: { summary: '给你糖吃' } }]), '[表情:给你糖吃]');
+    assert.equal(await h.segmentsToText([{ type: 'image', data: { file: 'a'.repeat(32), sub_type: 0 } }]), '[图片]');
+    assert.equal(await h.segmentsToText([{ type: 'image', data: { file: 'b'.repeat(32), sub_type: 1, summary: '[动画表情]' } }]), '[表情包]');
+    assert.equal(await h.segmentsToText([{ type: 'image', data: { file: 'c'.repeat(32), sub_type: 0, emoji_id: 'f96bf2d2d93c3530d5eb148f55206fb1', summary: '[给你糖吃]' } }]), '[表情包:给你糖吃]');
   } finally { await h.close(); }
 });
 

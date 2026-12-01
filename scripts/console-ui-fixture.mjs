@@ -134,7 +134,10 @@ export function makeFixtureState() {
       { time: timestamp, key: 'group:123456789', tool: 'qq_get_unread_messages', type: 'result', ok: true },
       { time: timestamp, key: 'group:123456789', tool: 'qq_get_message_detail', type: 'result', ok: false, error: '消息定位已失效' },
     ],
-    feedback: [{ time: timestamp, key: 'group:123456789', level: 'error', message: '离线演示错误。' }],
+    feedback: [
+      { id: 'fb-demo-1', time: timestamp, key: 'group:123456789', category: 'issue', level: 'error', status: 'open', message: '离线演示错误。' },
+      { id: 'fb-demo-2', time: timestamp, key: 'self', category: 'growth', level: 'info', status: 'open', title: '想练得更会接梗', message: '平时在群里遇到新黑话想更快反应过来。' },
+    ],
     decision: {
       config: normalizeDecisionConfig({ enabled: false }),
       credentials: { apiKeyConfigured: true, apiKeySource: 'env', roleApiKeyConfigured: true, roleApiKeySource: 'env', roleMemoryLlmReady: true },
@@ -571,6 +574,22 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           case '/api/console/mcp/qq/restart': return json({ ok: true, name: 'qq', action: 'restart', result: null });
           case '/api/socialV2/tool-log/clear': state.toolLog = []; return json({ ok: true });
           case '/api/socialV2/feedback-clear': state.feedback = []; return json({ ok: true });
+          case '/api/socialV2/feedback-delete': {
+            const id = String(body.id ?? '').trim();
+            const before = state.feedback.length;
+            state.feedback = state.feedback.filter(item => item.id !== id);
+            if (state.feedback.length === before) return json({ ok: false, error: '未找到对应反馈记录' }, 404);
+            return json({ ok: true, id, remaining: state.feedback.length });
+          }
+          case '/api/socialV2/feedback-status': {
+            const id = String(body.id ?? '').trim();
+            const status = String(body.status ?? '').trim();
+            const item = state.feedback.find(entry => entry.id === id);
+            if (!item) return json({ ok: false, error: '未找到对应反馈记录' }, 404);
+            if (!['open', 'planned', 'done'].includes(status)) return json({ ok: false, error: '无效状态' }, 400);
+            item.status = status;
+            return json({ ok: true, entry: item });
+          }
           case '/api/socialV2/reset': state.buffers = []; return json({ ok: true });
           case '/api/console/token': return json({ ok: true, token: body.token || 'offline-demo-token-123456', generated: !body.token });
           case '/api/test-send': return json({ ok: true, message_id: 'mock-message-001' });

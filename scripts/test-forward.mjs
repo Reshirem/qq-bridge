@@ -134,5 +134,24 @@ check('转发内视频消息保留文本占位与完整视频元数据', (
   && videoItem?.nativeMessageId === '1234567890'
 ), videoForward.messages[0]);
 
+const stickerForward = formatForwardResponse({
+  messages: [{
+    sender: '群友B',
+    message: [
+      { type: 'image', data: { file: '11111111111111111111111111111111', sub_type: 1 } },
+      { type: 'image', data: { file: '22222222222222222222222222222222', sub_type: 0, emoji_id: 'market01' } },
+      { type: 'image', data: { file: '33333333333333333333333333333333', sub_type: 0 } },
+      { type: 'mface', data: { emoji_id: 'mface01', emoji_package_id: '42', summary: '偷笑' } },
+    ],
+  }],
+});
+check('转发内表情包与普通图片区分文本标签和媒体类型', (
+  stickerForward.messages[0]?.text === '[表情包][表情包][图片][表情包:偷笑]'
+  && stickerForward.messages[0]?.media?.[0]?.kind === 'sticker'
+  && stickerForward.messages[0]?.media?.[1]?.kind === 'sticker'
+  && stickerForward.messages[0]?.media?.[2]?.kind === 'image'
+  && stickerForward.messages[0]?.media?.[3]?.kind === 'sticker'
+), stickerForward.messages[0]);
+
 console.log(`\n结果：${passed} 通过，${failed} 失败`);
 process.exitCode = failed > 0 ? 1 : 0;
