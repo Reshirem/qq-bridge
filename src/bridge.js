@@ -65,6 +65,7 @@ import { resolvePriceTable } from './model-prices.js';
 import { createTokenLedger, usageOfEvent } from './token-ledger.js';
 import { createAMemorixGateway, STICKER_NAMESPACE, validMemoryId } from './a-memorix-gateway.js';
 import { createChatLearningStore, createChatLearningWorker, normalizeLearningConfig, stickerWording } from './chat-learning.js';
+import { createPeopleStore, normalizeQQUserId } from './qq-people.js';
 import { createLearningSessionCleanup } from './learning-sessions.js';
 import { createLearningAssets } from './learning-assets.js';
 import { runBackgroundTurn, backgroundAnswerText, collectLearningTurn, learningSessionTitle } from './background-sessions.js';
@@ -119,6 +120,7 @@ const ROLE_STATE_FILE = path.join(STATE_DIR, 'current-role.json');
 let roleCardPromptTemplate = DESKTOP_AGENT_PROMPT_TEMPLATE_DEFAULTS.roleCard;
 let closeQQUnreadStore = () => {};
 const CHAT_LEARNING_FILE = path.join(STATE_DIR, 'chat-learning.json');
+const QQ_PEOPLE_FILE = path.join(STATE_DIR, 'qq-people.json');
 let shutdownChatLearning = async () => {};
 const FEEDBACK_FILE = path.join(STATE_DIR, 'feedback.json');
 const TOOL_LOG_FILE = path.join(STATE_DIR, 'tool-calls.jsonl');
@@ -1377,6 +1379,94 @@ async function main() {
     chatLearningError = `聊天学习库不可用，已保留原文件：${error.message}`;
     log(chatLearningError);
   }
+  let qqPeople = null;
+  let qqPeopleError = '';
+  try {
+    qqPeople = createPeopleStore(QQ_PEOPLE_FILE, { persist: atomicWriteJson });
+  } catch (error) {
+    qqPeopleError = `人物画像库不可用，已保留原文件：${error.message}`;
+    log(qqPeopleError);
+  }
+  const GROUP_MEMBER_CACHE_TTL_MS = 10 * 60 * 1000;
+  const groupMemberCache = new Map(); // groupKey -> { fetchedAt, byUserId: Map<uid, { card, nickname }> }
+  const groupMemberInFlight = new Map(); // groupKey -> Promise
+
+  function observeQQPerson({ userId, key = '', card = '', nickname = '' } = {}) {
+    if (!qqPeople) return;
+    try {
+      qqPeople.observe({ userId, key, card, nickname, ignoreUserId: selfUserId });
+    } catch {}
+  }
+
+  function resolveSenderDisplay(userId, key, senderObj = {}, fallbackName = '') {
+    const uid = userId != null ? String(userId).trim() : '';
+    const explicit = String(senderObj?.card || senderObj?.nickname || fallbackName || '').trim();
+    if (explicit && explicit !== uid) return explicit;
+    if (uid) {
+      const cached = groupMemberCache.get(key)?.byUserId?.get(uid);
+      if (cached?.card) return cached.card;
+      if (cached?.nickname) return cached.nickname;
+      const fromPeople = qqPeople?.resolveDisplayName(uid, key);
+      if (fromPeople) return fromPeople;
+    }
+    return explicit || uid || '未知';
+  }
+
+  function resolvePeopleForRead(key, messages) {
+    if (!qqPeople) return null;
+    try {
+      return qqPeople.resolveForMessages({
+        key,
+        messages,
+        ownerQQ: cfg.ownerQQ,
+        selfUserId,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function ensureGroupMemberNames(groupKey, groupId) {
+    if (!groupKey.startsWith('group:') || !bot?.health?.connected) return null;
+    const now = Date.now();
+    const cached = groupMemberCache.get(groupKey);
+    if (cached && now - cached.fetchedAt < GROUP_MEMBER_CACHE_TTL_MS) return cached;
+    if (groupMemberInFlight.has(groupKey)) return groupMemberInFlight.get(groupKey);
+    const pending = (async () => {
+      try {
+        const response = await withTimeout(
+          bot.request('get_group_member_list', { group_id: Number(groupId) }),
+          1500,
+          'group-member-cache',
+        );
+        const payload = response && typeof response === 'object' && response.data !== undefined ? response.data : response;
+        const raw = Array.isArray(payload) ? payload : (Array.isArray(payload?.data) ? payload.data : null);
+        if (!Array.isArray(raw)) return cached ?? null;
+        const byUserId = new Map();
+        for (const m of raw) {
+          const uid = normalizeQQUserId(m?.user_id ?? m?.userId);
+          if (!uid) continue;
+          const card = String(m?.card ?? '').trim();
+          const nickname = String(m?.nickname ?? m?.nick ?? '').trim();
+          byUserId.set(uid, { card, nickname });
+        }
+        const next = { fetchedAt: Date.now(), byUserId };
+        groupMemberCache.set(groupKey, next);
+        if (groupMemberCache.size > 200) {
+          const oldest = groupMemberCache.keys().next().value;
+          if (oldest) groupMemberCache.delete(oldest);
+        }
+        qqPeople?.observeGroupMembers(groupKey, raw, { ignoreUserId: selfUserId });
+        return next;
+      } catch {
+        return cached ?? null;
+      } finally {
+        if (groupMemberInFlight.get(groupKey) === pending) groupMemberInFlight.delete(groupKey);
+      }
+    })();
+    groupMemberInFlight.set(groupKey, pending);
+    return pending;
+  }
   const learningWorker = chatLearning ? createChatLearningWorker({
     store: chatLearning,
     getConfig: () => ({ ...cfg.chatLearning, nativeAccount: selfUserId || 'offline' }),
@@ -1385,10 +1475,11 @@ async function main() {
         if (!selfUserId || selfUserId !== item.nativeAccount) throw Error('QQ 学习来源的登录账号已切换');
         const [msg] = await readQQHistory(batch.key, 1, item.messageId);
         if (!msg || msg.messageId !== item.messageId) throw Error('QQ 暂未返回待学习的原消息，已保留任务');
-        item.text = msg.plain; item.userId = msg.userId;
+        item.text = msg.plain; item.userId = msg.userId; item.sender = msg.sender;
         item.media = msg.media.filter(m => m.kind === 'sticker' || m.emojiId || String(m.subType) === '1').slice(0,item.imageCount);
       }
     },
+    buildPeopleContext: (batch) => qqPeople?.knownContextForBatch(batch.messages.map((m) => m.userId)) ?? [],
     log,
     prepareImages: async (batch, config, signal) => {
       batchStickerFilterEvals.clear();
@@ -1441,12 +1532,27 @@ async function main() {
     },
     analyze: runVisualLearning,
     afterBatch: archiveLearningAfterBatch,
-    onComplete: ({ result }) => {
+    onComplete: ({ batch, result }) => {
       const kept = new Set((result?.stickers || []).filter(s => s?.isSticker).map(s => s.id));
       for (const [assetId, evalRes] of batchStickerFilterEvals) {
         decisionService.recordStickerFilterOutcome(evalRes, kept.has(assetId));
       }
       batchStickerFilterEvals.clear();
+      let peopleUpdated = 0;
+      if (qqPeople && Array.isArray(result?.people) && result.people.length > 0) {
+        try {
+          const learned = qqPeople.applyLearnedProposals(result.people, {
+            batchMessages: batch?.messages || [],
+            key: batch?.key || '',
+            ignoreUserId: selfUserId,
+            isSecret: (text) => containsKnownSecret(text, knownRuntimeSecrets()),
+          });
+          peopleUpdated = learned.updated;
+        } catch (error) {
+          log(`[people] 后台人物画像写入失败：${error?.message ?? error}`);
+        }
+      }
+      return { peopleUpdated };
     },
   }) : null;
   async function autoArchiveBackgroundSessions(cleanup) {
@@ -1669,6 +1775,7 @@ async function main() {
         if (!/^\d+$/.test(id)) return null;
         const nickname = String(item?.nickname ?? item?.name ?? '');
         const remark = String(item?.remark ?? item?.remark_name ?? '');
+        if (nickname) observeQQPerson({ userId: id, nickname });
         return { key: `private:${id}`, kind: 'private', id, name: truncateText(remark || nickname || id, 100), ...(remark ? { remark: truncateText(remark, 100) } : {}), ...(nickname ? { nickname: truncateText(nickname, 100) } : {}) };
       })
     ].filter(Boolean);
@@ -5580,11 +5687,13 @@ async function main() {
             const keptSet = new Set(messages.slice(0, msgs.length));
             const remaining = st.unread.filter((m) => !keptSet.has(m));
             const nextSeq = msgs.at(-1)?.seq ?? afterSeq ?? 0;
+            const people = resolvePeopleForRead(key, msgs);
             return {
               ok: true, key, nextAfterSeq: nextSeq, hasMore: st.unread.some(m => m.seq > nextSeq),
               ...(truncated ? { partial: true } : {}),
               messages: msgs,
               slang,
+              ...(people ? { people } : {}),
               bufferId: st.bufferId,
               unreadCount: remaining.length,
               readThroughSeq: readThroughSeqV2(st, remaining)
@@ -5599,11 +5708,13 @@ async function main() {
           if (req.headers['x-agent-token'] && key.startsWith('group:')) {
             decisionService.recordGroupRead(key, { source: 'unread', count: keptMessages.length });
           }
+          const unreadPeople = resolvePeopleForRead(key, fitted.messages);
           sendQQReadResult(key, st, {
             ok: true, key, nextAfterSeq, hasMore: st.unread.some(m => m.seq > nextAfterSeq),
             ...(fitted.truncated ? { partial: true } : {}),
             messages: fitted.messages,
-            slang: fitted.slang
+            slang: fitted.slang,
+            ...(unreadPeople ? { people: unreadPeople } : {})
           }, keptMessages, visit);
           return;
         }
@@ -5694,17 +5805,21 @@ async function main() {
                   : `本页内容较多，已按响应体积上限截断为前 ${msgs.length} 条。`
               };
             };
-            const buildHistoryPayload = (msgs, slang, truncated) => ({
-              ...historyEnvelope,
-              count: msgs.length,
-              messages: msgs,
-              slang,
-              ...olderUnreadMeta(msgs),
-              ...(truncated ? historyTruncationMeta(msgs) : {}),
-              bufferId: st.bufferId,
-              unreadCount: st.unread.length,
-              readThroughSeq: st.lastUnreadSeq || 0
-            });
+            const buildHistoryPayload = (msgs, slang, truncated) => {
+              const people = resolvePeopleForRead(key, msgs);
+              return {
+                ...historyEnvelope,
+                count: msgs.length,
+                messages: msgs,
+                slang,
+                ...(people ? { people } : {}),
+                ...olderUnreadMeta(msgs),
+                ...(truncated ? historyTruncationMeta(msgs) : {}),
+                bufferId: st.bufferId,
+                unreadCount: st.unread.length,
+                readThroughSeq: st.lastUnreadSeq || 0
+              };
+            };
             const { messages, slang, truncated } = fitQQReadPayloadToByteBudget(buildHistoryPayload, allMessages, {
               now,
               resolveSlang: (msgs) => chatLearning?.query(key, msgs.map(m => m.plain || m.text).join('\n'), { matchText: true }) ?? []
@@ -5727,11 +5842,13 @@ async function main() {
             if (req.headers['x-agent-token'] && key.startsWith('group:')) {
               decisionService.recordGroupRead(key, { source: anchor ? 'history_page' : 'history', count: messages.length });
             }
+            const historyPeople = resolvePeopleForRead(key, messages);
             sendQQReadResult(key, st, {
               ...historyEnvelope,
               count: messages.length,
               messages,
               slang,
+              ...(historyPeople ? { people: historyPeople } : {}),
               ...olderUnreadMeta(messages),
               ...(truncated ? historyTruncationMeta(messages) : {})
             }, st.unread.filter(m => ids.has(qqMessageId(m.messageId))), messages.length ? visit : null);
@@ -6887,7 +7004,8 @@ async function main() {
               info.text = truncateText(rawDetailText, QQ_MESSAGE_DETAIL_MAX_CHARS);
               info.textTruncated = rawDetailText.length > QQ_MESSAGE_DETAIL_MAX_CHARS;
             }
-            sendQQReadResult(key, st, { ok: true, key, messageId, info }, found && info ? [found] : []);
+            const detailPeople = info ? resolvePeopleForRead(key, [info]) : null;
+            sendQQReadResult(key, st, { ok: true, key, messageId, info, ...(detailPeople ? { people: detailPeople } : {}) }, found && info ? [found] : []);
           } catch (error) {
             sendJson({ ok: false, error: `获取消息详情失败：${error?.message ?? error}` }, error?.statusCode ?? 500);
           }
@@ -6983,7 +7101,14 @@ async function main() {
               }
             }
             if (mediaAccount !== String(selfUserId || '')) throw Error('QQ 账号已变化，请重新读取转发');
-            sendJson({ ok: true, key, id, ...formatted, messages: stripCardCoverUrlsInMessages(formatted.messages), nestedPreviews });
+            const strippedForwardMessages = stripCardCoverUrlsInMessages(formatted.messages);
+            const forwardPeople = resolvePeopleForRead(key, strippedForwardMessages);
+            sendJson({
+              ok: true, key, id, ...formatted,
+              messages: strippedForwardMessages,
+              nestedPreviews,
+              ...(forwardPeople ? { people: forwardPeople } : {}),
+            });
           } catch (error) {
             log(`合并转发查询失败 ${key} ${id}: ${error?.message ?? error}`);
             sendJson({ ok: false, error: `合并转发查询失败：${error?.message ?? error}` }, 500);
@@ -7257,6 +7382,14 @@ async function main() {
             const payload = response && typeof response === 'object' && response.data !== undefined ? response.data : response;
             const raw = Array.isArray(payload) ? payload : (Array.isArray(payload?.data) ? payload.data : null);
             if (!raw) { sendJson({ ok: false, error: '网关返回的成员列表格式异常，已拒绝' }, 502); return; }
+            const byUserId = new Map();
+            for (const m of raw) {
+              const uid = normalizeQQUserId(m?.user_id ?? m?.userId);
+              if (!uid) continue;
+              byUserId.set(uid, { card: String(m?.card ?? '').trim(), nickname: String(m?.nickname ?? m?.nick ?? '').trim() });
+            }
+            groupMemberCache.set(key, { fetchedAt: Date.now(), byUserId });
+            qqPeople?.observeGroupMembers(key, raw, { ignoreUserId: selfUserId });
             const members = raw.slice(0, limit).map((m) => ({
               userId: m?.user_id != null ? String(m.user_id) : '',
               nickname: truncateText(String(m?.nickname ?? ''), 40),
@@ -7269,6 +7402,134 @@ async function main() {
             sendJson({ ok: false, error: `获取群成员失败：${error?.message ?? error}` }, 500);
           }
           return;
+        }
+        // ── 人物画像查询与更新（全局 desktop-agent 工具，挂载在 /api/socialV2/ 下）──
+        if (req.method === 'GET' && url.pathname === '/api/socialV2/people') {
+          const token = String(req.headers['x-agent-token'] ?? '').trim();
+          if (!token || !isDesktopAgentToken(token)) {
+            sendJson({ ok: false, error: '查询人物画像必须使用全局数字角色令牌' }, 403);
+            return;
+          }
+          if (!qqPeople) {
+            sendJson({ ok: false, error: qqPeopleError || '人物画像库当前不可用' }, 503);
+            return;
+          }
+          const userId = String(url.searchParams.get('userId') ?? '').trim();
+          const query = String(url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim();
+          const key = String(url.searchParams.get('key') ?? '').trim();
+          const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+          if (userId && !normalizeQQUserId(userId)) {
+            sendJson({ ok: false, error: 'userId 必须是有效的正整数 QQ 号' }, 400);
+            return;
+          }
+          const result = qqPeople.searchForAgent({ userId, query, key, limit, ownerQQ: cfg.ownerQQ });
+          sendJson({ ok: true, ...result });
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/api/socialV2/person') {
+          const token = String(req.headers['x-agent-token'] ?? '').trim();
+          if (!token || !isDesktopAgentToken(token)) {
+            sendJson({ ok: false, error: '更新人物画像必须使用全局数字角色令牌' }, 403);
+            return;
+          }
+          if (!qqPeople) {
+            sendJson({ ok: false, error: qqPeopleError || '人物画像库当前不可用' }, 503);
+            return;
+          }
+          const body = await readBody();
+          const secretTexts = [
+            body.name, body.relation, body.impression,
+            ...(Array.isArray(body.addAliases) ? body.addAliases : (typeof body.addAliases === 'string' ? [body.addAliases] : [])),
+          ];
+          const runtimeSecrets = knownRuntimeSecrets();
+          if (secretTexts.some((t) => t != null && containsKnownSecret(String(t), runtimeSecrets))) {
+            sendJson({ ok: false, error: '人物画像内容包含内部令牌或私钥，已阻止写入' }, 403);
+            return;
+          }
+          try {
+            const { person, created, lockedFields } = qqPeople.upsertByAgent({
+              userId: body.userId,
+              name: body.name,
+              addAliases: body.addAliases,
+              removeAliases: body.removeAliases,
+              relation: body.relation,
+              impression: body.impression,
+            });
+            log(`[people] 全局数字角色${created ? '新建' : '更新'}人物画像 ${person.userIds[0]}（${person.name || person.qqNickname || person.id}）`);
+            appendActivity(`全局数字角色更新人物画像：QQ ${person.userIds[0]}${person.name ? `（${person.name}）` : ''}`);
+            sendJson({
+              ok: true,
+              created,
+              ...(lockedFields.length ? { lockedFields, note: `以下字段已被控制台确认锁定，未覆盖：${lockedFields.join('、')}` } : {}),
+              person: qqPeople.searchForAgent({ userId: person.userIds[0], ownerQQ: cfg.ownerQQ }).person,
+            });
+          } catch (error) {
+            sendJson({ ok: false, error: error?.message ?? String(error) }, error?.statusCode ?? 400);
+          }
+          return;
+        }
+        // ── 人物画像控制台管理接口（仅本机控制台可用，禁止 agent-call/x-agent-token）──
+        if (url.pathname === '/api/people' || url.pathname === '/api/people/merge' || url.pathname === '/api/people/delete') {
+          if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+            sendJson({ ok: false, error: '人物画像管理接口仅控制台可用' }, 403);
+            return;
+          }
+          if (!qqPeople) {
+            sendJson({ ok: false, error: qqPeopleError || '人物画像库当前不可用' }, 503);
+            return;
+          }
+          if (req.method === 'GET' && url.pathname === '/api/people') {
+            const query = String(url.searchParams.get('q') ?? '').trim();
+            const key = String(url.searchParams.get('key') ?? '').trim();
+            const onlyNamed = url.searchParams.get('onlyNamed') === '1' || url.searchParams.get('onlyNamed') === 'true';
+            const confirmedOnly = url.searchParams.get('confirmedOnly') === '1' || url.searchParams.get('confirmedOnly') === 'true';
+            const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+            const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+            const data = qqPeople.list({ query, key, onlyNamed, confirmedOnly, offset, limit });
+            sendJson({ ok: true, ownerQQ: cfg.ownerQQ != null ? String(cfg.ownerQQ) : '', ...data });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/people') {
+            const body = await readBody();
+            try {
+              const { person, created } = qqPeople.saveManual({
+                id: body.id,
+                userIds: body.userIds,
+                name: body.name,
+                aliases: body.aliases,
+                relation: body.relation,
+                impression: body.impression,
+                confirmed: body.confirmed === true,
+              });
+              log(`[people] 控制台${created ? '新建' : '编辑'}人物画像 ${person.id}（QQ: ${person.userIds.join(', ')}）`);
+              sendJson({ ok: true, created, person });
+            } catch (error) {
+              sendJson({ ok: false, error: error?.message ?? String(error) }, error?.statusCode ?? 400);
+            }
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/people/merge') {
+            const body = await readBody();
+            try {
+              const result = qqPeople.mergePeople(body.targetId, body.sourceId);
+              log(`[people] 控制台合并人物画像 ${body.sourceId} -> ${body.targetId}`);
+              sendJson({ ok: true, ...result });
+            } catch (error) {
+              sendJson({ ok: false, error: error?.message ?? String(error) }, error?.statusCode ?? 400);
+            }
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/people/delete') {
+            const body = await readBody();
+            try {
+              const result = qqPeople.deletePerson(body.id);
+              log(`[people] 控制台删除人物画像 ${body.id}`);
+              sendJson({ ok: true, ...result });
+            } catch (error) {
+              sendJson({ ok: false, error: error?.message ?? String(error) }, error?.statusCode ?? 400);
+            }
+            return;
+          }
         }
         // ── QQ 会话目录（仅全局桌面 agent，可按需发现可读写来源）──────────────
         if (req.method === 'GET' && url.pathname === '/api/socialV2/conversations') {
@@ -8459,6 +8720,14 @@ async function main() {
     const rawEntries = Array.isArray(data) ? data : data?.messages;
     if (!Array.isArray(rawEntries)) throw new Error('QQ 历史响应缺少消息列表');
     const entries = rawEntries.slice(0, count);
+    if (kind === 'group' && entries.some((entry) => {
+      const s = entry?.sender && typeof entry.sender === 'object' ? entry.sender : {};
+      const uid = s.user_id ?? s.userId ?? entry?.user_id ?? entry?.userId;
+      const explicit = String(s.card || s.nickname || entry?.sender_name || '').trim();
+      return uid != null && (!explicit || explicit === String(uid));
+    })) {
+      await ensureGroupMemberNames(key, id);
+    }
     const pageRowsById = new Map();
     for (const entry of entries) {
       const mid = qqMessageId(entry?.message_id ?? entry?.messageId);
@@ -8485,7 +8754,10 @@ async function main() {
       const segments = Array.isArray(entry?.message) || typeof entry?.message === 'string' ? entry.message : [];
       const senderObj = entry?.sender && typeof entry.sender === 'object' ? entry.sender : {};
       const userId = senderObj.user_id ?? senderObj.userId ?? entry?.user_id ?? entry?.userId ?? null;
-      const sender = senderObj.card || senderObj.nickname || entry?.sender_name || (userId != null ? String(userId) : '未知');
+      if (userId != null && (senderObj.card || senderObj.nickname)) {
+        observeQQPerson({ userId, key, card: kind === 'group' ? senderObj.card : '', nickname: senderObj.nickname });
+      }
+      const sender = resolveSenderDisplay(userId, key, senderObj, entry?.sender_name);
       const resolveAtName = null;
       const replyTo = await resolveReplyObjectFromSegments(segments, kind, id, lookupRow);
       const resolveReply = async (replyId) => {
@@ -8494,7 +8766,7 @@ async function main() {
           return replyTo;
         }
         const row = await lookupRow(replyId);
-        return row ? buildReplyToFromRow(row, cleanId) : null;
+        return row ? buildReplyToFromRow(row, cleanId, key) : null;
       };
       const text = await segmentsToText(segments, { resolveAtName, resolveReply, includeReply: false });
       const plain = await segmentsToText(segments, { resolveAtName, resolveReply, includeReply: true });
@@ -10775,7 +11047,7 @@ async function main() {
 
   let unreadStore = null;
   let reminderAccount = '';
-  closeQQUnreadStore = () => unreadStore?.close();
+  closeQQUnreadStore = () => { try { qqPeople?.flush(); } catch {} unreadStore?.close(); };
   function bindNativeReminders(account) {
     if (reminderAccount === account) return;
     clearIncomingImagePrefetchQueue();
@@ -11039,13 +11311,13 @@ async function main() {
     return true;
   }
 
-  async function buildReplyToFromRow(row, expectedId = null) {
+  async function buildReplyToFromRow(row, expectedId = null, key = '') {
     const rawId = qqMessageId(row?.message_id ?? row?.messageId);
     if (!rawId || (expectedId != null && rawId !== String(expectedId))) return null;
     const segments = Array.isArray(row?.message) || typeof row?.message === 'string' ? row.message : [];
     const senderObj = row?.sender && typeof row?.sender === 'object' ? row.sender : {};
     const userId = senderObj.user_id ?? senderObj.userId ?? row?.user_id ?? row?.userId ?? null;
-    const sender = senderObj.card || senderObj.nickname || row?.sender_name || (userId != null ? String(userId) : '未知');
+    const sender = resolveSenderDisplay(userId, key, senderObj, row?.sender_name);
     const text = truncateText(await segmentsToText(segments, { includeReply: false }), 200);
     const media = extractMediaFromSegments(segments);
     const cards = extractCardsFromSegments(segments);
@@ -11070,13 +11342,14 @@ async function main() {
     const seg = segments.find(item => item?.type === 'reply' && qqMessageId(item?.data?.id));
     if (!seg) return null;
     const targetId = qqMessageId(seg.data.id);
+    const key = convKey(kind, convId);
     if (isValidReplySourceRow(seg.data?.source, kind, convId, targetId)) {
-      const built = await buildReplyToFromRow(seg.data.source, targetId);
+      const built = await buildReplyToFromRow(seg.data.source, targetId, key);
       if (built) return built;
     }
     const row = typeof lookupRow === 'function' ? await lookupRow(targetId) : null;
     if (row) {
-      const built = await buildReplyToFromRow(row, targetId);
+      const built = await buildReplyToFromRow(row, targetId, key);
       if (built) return built;
     }
     return { messageId: `id:${targetId}` };
@@ -11085,13 +11358,20 @@ async function main() {
   async function resolveReplyInfo(kind, convId, messageId, { includeReplyTo = false } = {}) {
     const row = await fetchSingleQQRow(kind, convId, messageId);
     if (!row) return null;
+    const key = convKey(kind, convId);
     const forwardIds = extractForwardIds(row.message);
     const media = extractMediaFromSegments(row.message);
     const compactedMedia = media.length ? compactModelMessage({ media }).media : undefined;
     const cards = extractCardsFromSegments(row.message);
     const senderObj = row?.sender && typeof row?.sender === 'object' ? row.sender : {};
     const rawUserId = senderObj.user_id ?? senderObj.userId ?? row?.user_id ?? row?.userId;
-    const sender = senderObj.card || senderObj.nickname || row?.sender_name || String(rawUserId);
+    if (kind === 'group') {
+      const explicit = String(senderObj.card || senderObj.nickname || row?.sender_name || '').trim();
+      if (rawUserId != null && (!explicit || explicit === String(rawUserId))) {
+        await ensureGroupMemberNames(key, convId);
+      }
+    }
+    const sender = resolveSenderDisplay(rawUserId, key, senderObj, row?.sender_name);
     const replyTo = includeReplyTo
       ? await resolveReplyObjectFromSegments(row.message, kind, convId, (rid) => fetchSingleQQRow(kind, convId, rid))
       : null;
@@ -11418,7 +11698,15 @@ async function main() {
     if (!unreadStore || String(event.self_id) !== reminderAccount || !bot.health?.connected) return;
     const messageId = qqMessageId(event.message_id);
     if (!messageId || unreadStore.seen(key,messageId)) return;
-    const sender = String(event.sender?.card || event.sender?.nickname || senderId);
+    if (senderId && senderId !== String(event.self_id)) {
+      observeQQPerson({
+        userId: senderId,
+        key,
+        card: kind === 'group' ? event.sender?.card : '',
+        nickname: event.sender?.nickname,
+      });
+    }
+    const sender = resolveSenderDisplay(senderId, key, event?.sender);
     if (kind === 'private' && senderId && senderId !== String(event.self_id)) {
       for (const seg of Array.isArray(event.message) ? event.message : []) {
         if (seg?.type !== 'card' && seg?.type !== 'json') continue;

@@ -723,3 +723,46 @@ test('qq_send_message surfaces per-item sent/unknown/skipped results and anti-du
   assert.match(res.content[0].text, /请勿重复发送/);
   assert.match(res.content[0].text, /qq_get_conversation_history/);
 });
+
+test('qq_get_person and qq_update_person forward queries and profile updates to bridge /api/socialV2 endpoints', async () => {
+  const requests = [];
+  const callTool = loadQQTools(async (url, init = {}) => {
+    const parsedUrl = new URL(String(url));
+    requests.push({
+      path: `${parsedUrl.pathname}${parsedUrl.search}`,
+      method: init.method || 'GET',
+      body: init.body ? JSON.parse(init.body) : null,
+    });
+    if (parsedUrl.pathname === '/api/socialV2/people') {
+      return Response.json({ ok: true, found: true, person: { userId: '123456', name: '示例熟人', aliases: ['群A马甲'] } });
+    }
+    if (parsedUrl.pathname === '/api/socialV2/person') {
+      return Response.json({ ok: true, created: false, person: { userId: '123456', name: '示例熟人', aliases: ['群A马甲', '新外号'] } });
+    }
+    return Response.json({ ok: true });
+  });
+
+  const got = await callTool('qq_get_person', { userId: '123456' });
+  assert.equal(got.isError, undefined);
+  assert.equal(requests[0].method, 'GET');
+  assert.equal(requests[0].path, '/api/socialV2/people?userId=123456');
+  assert.match(got.content[0].text, /群A马甲/);
+
+  const updated = await callTool('qq_update_person', {
+    userId: '123456',
+    name: '示例熟人',
+    addAliases: ['新外号'],
+    relation: '熟人',
+    impression: '喜欢聊天',
+  });
+  assert.equal(updated.isError, undefined);
+  assert.equal(requests[1].method, 'POST');
+  assert.equal(requests[1].path, '/api/socialV2/person');
+  assert.deepEqual(requests[1].body, {
+    userId: '123456',
+    name: '示例熟人',
+    addAliases: ['新外号'],
+    relation: '熟人',
+    impression: '喜欢聊天',
+  });
+});

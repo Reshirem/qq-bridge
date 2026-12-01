@@ -55,6 +55,7 @@
     </nav>
     <nav class="section-tabs" data-group="social-v2" aria-label="QQ 消息" hidden>
       <a href="#social-v2" data-view="social-v2">消息来源</a>
+      <a href="#people" data-view="people">人物画像</a>
       <a href="#qq-settings" data-view="qq-settings">提醒与发送</a>
     </nav>
     <nav class="section-tabs" data-group="memory-organizer" aria-label="长期记忆" hidden>
@@ -548,6 +549,47 @@
     <p id="v2ResetHint" class="meta"></p>
     <button id="v2ResetBtn" disabled class="small danger">清空缓存</button><span id="v2ResetMsg" class="meta" role="status"></span>
   </details>
+</section>
+<section id="section-people" data-page="people" hidden class="card span-all">
+  <div class="memory-heading"><div><h2>人物画像</h2><p class="meta">以 QQ 号（userId）为主键跨群认人：自动收集各群名片与主昵称，承载常用称呼、外号、关系与简短印象；读聊天历史时自动浮现给角色。勾选「已确认锁定」后，角色自动更新不会覆盖称呼、关系和印象。</p></div><button id="peopleNew" type="button" class="small">新增人物</button></div>
+  <p id="peopleSummary" class="meta" role="status"></p>
+  <div class="row knowledge-filters">
+    <input id="peopleQuery" type="text" aria-label="搜索人物" placeholder="搜索 QQ 号、称呼、外号、群名片或印象">
+    <select id="peopleFilter" aria-label="筛选人物">
+      <option value="">全部记录</option>
+      <option value="named">已记称呼 / 外号 / 关系</option>
+      <option value="confirmed">仅已确认锁定</option>
+    </select>
+    <button id="peopleSearch" type="button" class="small">搜索 / 刷新</button>
+  </div>
+  <div class="knowledge-columns">
+    <div>
+      <div id="peopleRecords" class="knowledge-list"></div>
+      <div class="row"><button id="peoplePrevious" type="button" class="small">上一页</button><span id="peoplePage" class="meta"></span><button id="peopleNext" type="button" class="small">下一页</button></div>
+    </div>
+    <div class="knowledge-editor">
+      <h3 id="peopleEditorTitle">新增人物</h3>
+      <div class="knowledge-form">
+        <label for="peopleUserIds" class="knowledge-wide">QQ 号（支持逗号分隔绑定大小号）<input id="peopleUserIds" type="text" placeholder="如 123456789 或 123456789, 987654321"></label>
+        <label for="peopleName">常用称呼<input id="peopleName" type="text" maxlength="40" placeholder="平时怎么叫他"></label>
+        <label for="peopleRelation">关系定位<input id="peopleRelation" type="text" maxlength="120" placeholder="如 哥哥的熟人 / 同好群画师"></label>
+        <label for="peopleAliases" class="knowledge-wide">外号 / 别称（逗号分隔）<input id="peopleAliases" type="text" placeholder="大家常喊的外号或曾用称呼，逗号分隔"></label>
+        <label for="peopleImpression" class="knowledge-wide">简短人物印象（仅写「他是谁」，不写私聊隐私）<textarea id="peopleImpression" rows="3" maxlength="300" placeholder="爱好、说话风格、角色设定等一两句印象"></textarea></label>
+        <label class="memory-toggle knowledge-wide"><input id="peopleConfirmed" type="checkbox"> 已确认锁定（防止角色自动覆盖称呼、关系、印象或删除既有外号）</label>
+      </div>
+      <div class="row"><button id="peopleSave" type="button" class="primary">保存</button><button id="peopleDelete" type="button" class="small danger" disabled>删除</button></div>
+      <p id="peopleActionStatus" class="meta" role="status"></p>
+      <details id="peopleMergeBox" hidden>
+        <summary>合并大小号（将另一条人物记录并入当前人物）</summary>
+        <div class="row">
+          <select id="peopleMergeSource" aria-label="选择要并入的人物"></select>
+          <button id="peopleMergeBtn" type="button" class="small">合并到当前人物</button>
+        </div>
+        <p class="meta">合并会把对方的 QQ 号、外号和各群名片一起归到当前人物下，并删除被合并的旧记录。</p>
+      </details>
+      <details open><summary>自动收集的名片与活跃信息</summary><pre id="peopleMeta" class="knowledge-evidence">暂无记录</pre></details>
+    </div>
+  </div>
 </section>
 <section data-page="qq-settings" hidden class="card">
   <h2>提醒规则</h2>

@@ -27,6 +27,7 @@ import { createQQImageReferences } from '../src/qq-image-references.js';
 import * as forward from '../src/forward.js';
 import * as sticker from '../src/sticker-lib.js';
 import * as chatLearning from '../src/chat-learning.js';
+import * as qqPeopleModule from '../src/qq-people.js';
 import * as learningAssets from '../src/learning-assets.js';
 import * as learningApi from '../src/learning-api.js';
 import * as backgroundSessions from '../src/background-sessions.js';
@@ -228,8 +229,8 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
   if (connectStart < 0) throw new Error('Cannot locate bridge connection startup in the offline fixture');
   source = source.slice(0, connectStart) + `
   return {
-    closeUnreadStore: () => { dshMcp.close(); tokenLedger.close(); closeQQUnreadStore(); }, sendStickerV2, startConsoleServer, refreshBridgeSettings, api, bot,
-    syncStickerLibrary, getStickerImageData, visibleStickers,
+    closeUnreadStore: () => { dshMcp.close(); tokenLedger.close(); qqPeople?.flush(); closeQQUnreadStore(); }, sendStickerV2, startConsoleServer, refreshBridgeSettings, api, bot,
+    syncStickerLibrary, getStickerImageData, visibleStickers, qqPeople,
     learningWorker, runVisualLearning, analyzeCuratorGroup, decisionService, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, memoryOrganizerPatchText,
     chunkMemoryOrganizerEvents,
     ensureDesktopAgentSession, recreateDesktopAgentSession, getSocialV2State, checkDsh,
@@ -308,7 +309,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
       close() {},
     }),
     openNativeReminders, NativeQQ: FakeBot, qqChannelConfig, ...markdown, ...qqCard, ...sensitive, ...autonomyPolicy, ...devTasks, ...devModels, ...qqMessageReference, ...safeFetch, ...forward, ...sticker,
-    ...backgroundSessions, ...learningRunner, MARKET_PAGE_SIZE, ...chatLearning, ...learningAssets, ...learningApi, ...learningSessions, ...memoryOrganizer, ...memoryCurator, ...decisionServiceModule,
+    ...backgroundSessions, ...learningRunner, MARKET_PAGE_SIZE, ...chatLearning, ...qqPeopleModule, ...learningAssets, ...learningApi, ...learningSessions, ...memoryOrganizer, ...memoryCurator, ...decisionServiceModule,
     memoryOrganizerDesktopProvider: () => null, memoryOrganizerCliLaunch: () => ({command:'fixture-dsh',args:[],env:{},shell:false}), ...sleepSchedule, ...dshDiagnostics,
     createModelCatalog, ...modelPrices, ...tokenLedger, ...memorixGateway, createStickerMemory, createMarketPacks, localMarketPackIds, analyzeMarketPack, ...presetPrompt, ...desktopAgentPromptTemplates,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。

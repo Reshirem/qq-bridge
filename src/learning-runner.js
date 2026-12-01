@@ -49,7 +49,8 @@ export function parseLearningResult(text, mode = 'chat') {
   } catch (error) {
     throw Object.assign(new SyntaxError(error.message), { code: 'LEARNING_INVALID_JSON' });
   }
-  if (!result || (mode !== 'market' && !Array.isArray(result.slang)) || !Array.isArray(result.stickers)) {
+  if (!result || (mode !== 'market' && !Array.isArray(result.slang)) || !Array.isArray(result.stickers)
+    || (result.people !== undefined && !Array.isArray(result.people))) {
     throw Object.assign(new Error('学习模型返回的 JSON 格式不正确'), { code: 'LEARNING_INVALID_JSON' });
   }
   return result;

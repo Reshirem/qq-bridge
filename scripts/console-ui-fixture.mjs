@@ -84,6 +84,14 @@ export function makeFixtureState() {
   }));
   return {
     role: '小鲸鱼', desktopAgentStopped: false,
+    people: [
+      {
+        id: 'p_demo1', userIds: ['10001'], name: '示例熟人', aliases: ['群A马甲', '阿明'],
+        qqNickname: '示例主号', groupCards: { 'group:20001': { card: '群A马甲', seenAt: '2026-12-01T08:00:00Z' } },
+        relation: '同好群熟人', impression: '喜欢聊游戏和画画', confirmed: true, source: 'manual',
+        seenCount: 12, firstSeenAt: '2026-11-20T08:00:00Z', lastSeenAt: '2026-12-01T08:00:00Z', updatedAt: '2026-12-01T08:00:00Z',
+      },
+    ],
     desktopAgentPendingInput: [], desktopAgentRetry: null,
     dshMcp: { state: 'ready', supported: true, checkedAt: null, servers: [
       { name: 'qq', managed: true, configured: true, status: { state: 'connected', toolCount: 28 } },
@@ -264,6 +272,11 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           }
           case '/api/learning/status': return json({ ok: true, config: state.learning, sessions: { tracked: 4, cleanupBusy: false, dshReady: true }, running: false, pending: 12, runs: 4, words: state.slang.length, pictures: state.learnedStickers.length, dropped: 0 });
           case '/api/dev/status': return json({ ok: true, enabled: true, worker: { pid: 4312, startedAt: timestamp, heartbeatAt: timestamp, alive: true }, model: 'opencode/deepseek-v4.1-flash-free', variant: 'max', counts: { pending: 0, running: 0, done: 4, failed: 0, cancelled: 0 }, total: 4, latest: null });
+          case '/api/people': {
+            const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+            const filtered = state.people.filter(p => !q || JSON.stringify(p).toLowerCase().includes(q));
+            return json({ ok: true, ownerQQ: state.ownerQQ || '', total: filtered.length, totalAll: state.people.length, namedCount: state.people.length, confirmedCount: state.people.filter(p => p.confirmed).length, offset: 0, limit: 30, items: filtered });
+          }
           case '/api/slang':
           case '/api/learning/stickers': {
             const collection = path === '/api/slang' ? state.slang : state.learnedStickers;
@@ -434,6 +447,25 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
             return json({ ok: true, entry });
           }
           case '/api/slang/delete': state.slang = state.slang.filter(e => e.id !== body.id); return json({ ok: true });
+          case '/api/people': {
+            let person = state.people.find(p => p.id === body.id);
+            const uids = String(body.userIds || '').split(/[\s,，]+/).filter(Boolean);
+            const aliases = String(body.aliases || '').split(/[,，、;\n]+/).map(s => s.trim()).filter(Boolean);
+            if (!person) { person = { id: `p_demo_${state.people.length + 1}`, groupCards: {}, seenCount: 0 }; state.people.push(person); }
+            Object.assign(person, { userIds: uids, name: body.name || '', aliases, relation: body.relation || '', impression: body.impression || '', confirmed: Boolean(body.confirmed), source: 'manual' });
+            return json({ ok: true, person });
+          }
+          case '/api/people/merge': {
+            const target = state.people.find(p => p.id === body.targetId);
+            const source = state.people.find(p => p.id === body.sourceId);
+            if (target && source) {
+              target.userIds = [...new Set([...target.userIds, ...source.userIds])];
+              target.aliases = [...new Set([...target.aliases, ...source.aliases])];
+              state.people = state.people.filter(p => p.id !== source.id);
+            }
+            return json({ ok: true, person: target, mergedId: body.sourceId });
+          }
+          case '/api/people/delete': state.people = state.people.filter(p => p.id !== body.id); return json({ ok: true });
           case '/api/learning/stickers/delete': state.learnedStickers = state.learnedStickers.filter(e => e.id !== body.id); return json({ ok: true });
           case '/api/role': state.role = body.role; return json({ ok: true });
           case '/api/roles/create': {

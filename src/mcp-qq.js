@@ -317,6 +317,61 @@ server.tool(
 );
 
 server.tool(
+  'qq_get_person',
+  '按 QQ 号（userId）或关键词（常用称呼、外号、各群名片、关系或印象）查询本地人物画像库；都不传时列出已记住称呼/外号/关系的熟人清单。读消息历史时桥接已自动在响应外层附带本页出场人物的 people 字典，本工具用于主动反查某人或按外号找人。',
+  {
+    userId: z.union([z.number(), z.string()]).optional().describe('要查询的精确 QQ 号（优先按 QQ 号精确查）'),
+    query: z.string().optional().describe('按称呼、外号、群名片、关系或印象模糊查找'),
+    key: z.string().optional().describe('可选，限定只在某个群出现过的人物（格式 group:群号）'),
+    limit: z.number().int().min(1).max(50).optional().describe('最多返回条数，默认 20，最大 50')
+  },
+  async ({ userId, query, key, limit }) => {
+    try {
+      const q = new URLSearchParams();
+      if (userId !== undefined && userId !== null && String(userId).trim() !== '') q.set('userId', String(userId).trim());
+      if (query && query.trim()) q.set('q', query.trim());
+      if (key && key.trim()) q.set('key', key.trim());
+      if (limit != null) q.set('limit', String(limit));
+      const suffix = q.size ? `?${q.toString()}` : '';
+      const data = await agentApi(`/api/socialV2/people${suffix}`);
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `查询人物画像失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_update_person',
+  '按稳定 QQ 号（userId）记录或补充某人的人物画像：常用称呼（name）、别人喊的外号（addAliases/removeAliases）、关系定位（relation）与一两句稳定印象（impression）。仅记录跨场合可识别的「他是谁」（勿写入具体私聊内容或隐私细节）；号主在控制台已确认锁定的字段不会被覆盖。',
+  {
+    userId: z.union([z.number(), z.string()]).describe('目标人物的 QQ 号（正整数）'),
+    name: z.string().max(40).optional().describe('平时怎么称呼他（常用称呼，留空字符串可清除未锁定称呼）'),
+    addAliases: z.union([z.array(z.string()), z.string()]).optional().describe('要追加的外号、别称或常被大家喊的名字（数组或逗号分隔字符串）'),
+    removeAliases: z.union([z.array(z.string()), z.string()]).optional().describe('要移除的过时或误记外号（未锁定时生效）'),
+    relation: z.string().max(120).optional().describe('简短关系定位（如“哥哥的好友”“同好群画师”）'),
+    impression: z.string().max(300).optional().describe('一两句稳定的人物印象（爱好、物种设定、说话风格等；不要塞私聊秘密）')
+  },
+  async ({ userId, name, addAliases, removeAliases, relation, impression }) => {
+    try {
+      const payload = { userId: String(userId).trim() };
+      if (name !== undefined) payload.name = name;
+      if (addAliases !== undefined) payload.addAliases = addAliases;
+      if (removeAliases !== undefined) payload.removeAliases = removeAliases;
+      if (relation !== undefined) payload.relation = relation;
+      if (impression !== undefined) payload.impression = impression;
+      const data = await agentApi('/api/socialV2/person', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `更新人物画像失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
   'qq_send_group_message',
   '向指定 QQ 群发送一条纯文本消息；如需引用，可传 replyToMessageId（id:QQ消息ID 或 seq:本地序号），可先用 qq_get_conversation_history / qq_get_message_detail 查询。兼容发送入口，优先使用 qq_send_message。不要在发送后输出“已发送”类汇报。',
   {
@@ -403,7 +458,7 @@ server.tool(
 
 server.tool(
   'qq_get_conversation_history',
-  '按需读取目标会话的 QQ 消息历史。默认按未读数+10（最少 20，最大 500）获取最新记录，也可自行指定 count，或传 messageId 从指定消息附近读取。返回 previousHandled（本轮前上次处理该会话的时间）、lastAiReply 及每条消息的 isNew 标记（true 表示上次处理后新到的消息，false 表示背景消息；同一回合内多次读取不会冲掉 previousHandled 与 isNew）。若某条消息引用/回复了其他消息，附带结构化 replyTo（含被引用消息的 messageId=id:...、sender、text、at/ago、hasMedia、forwardIds）；被引用消息带图或带转发时，直接使用 replyTo.messageId 调用 qq_get_message_images / qq_get_message_detail，或使用 replyTo.forwardIds 展开转发。若消息包含卡片，会在结构化 cards 中附带清洗后的完整链接 url 与 hasCover 标记；需要查看卡片封面图时可按该消息 ID 调 qq_get_message_images。默认 reverseOrder=true 时 messages 数组按倒序（最新在前、最旧在后）排列，阅读时请从后往前按时间顺序串联上下文。积压时可先读最新一页；若之前仍有未读新消息，返回 hasOlderUnread=true、olderUnreadCount 与 nextMessageId（id:...），可按需传入 messageId=nextMessageId 往前翻页；单页超出字节上限时会自动截断并标记 partial=true，同样可用 nextMessageId 翻页。读过最新一页后，调用 agent_rest 或回合正常结束时会自动清掉读取前的未读计数与早期提醒，读取开始后新到的消息保留为未读；带 messageId 查旧页只确认实际返回的队列条目。每条消息正文最多返回 1000 字符（超出时附带尾段 tail）；需查超长消息全文可用 qq_get_message_detail。',
+  '按需读取目标会话的 QQ 消息历史。默认按未读数+10（最少 20，最大 500）获取最新记录，也可自行指定 count，或传 messageId 从指定消息附近读取。响应外层若出现 people 字典，按 QQ 号（userId）自动附带本页人物的常用称呼、外号、在其他群用过的群名片、关系与印象，便于跨群认出同一个人。返回 previousHandled（本轮前上次处理该会话的时间）、lastAiReply 及每条消息的 isNew 标记（true 表示上次处理后新到的消息，false 表示背景消息；同一回合内多次读取不会冲掉 previousHandled 与 isNew）。若某条消息引用/回复了其他消息，附带结构化 replyTo（含被引用消息的 messageId=id:...、sender、text、at/ago、hasMedia、forwardIds）；被引用消息带图或带转发时，直接使用 replyTo.messageId 调用 qq_get_message_images / qq_get_message_detail，或使用 replyTo.forwardIds 展开转发。若消息包含卡片，会在结构化 cards 中附带清洗后的完整链接 url 与 hasCover 标记；需要查看卡片封面图时可按该消息 ID 调 qq_get_message_images。默认 reverseOrder=true 时 messages 数组按倒序（最新在前、最旧在后）排列，阅读时请从后往前按时间顺序串联上下文。积压时可先读最新一页；若之前仍有未读新消息，返回 hasOlderUnread=true、olderUnreadCount 与 nextMessageId（id:...），可按需传入 messageId=nextMessageId 往前翻页；单页超出字节上限时会自动截断并标记 partial=true，同样可用 nextMessageId 翻页。读过最新一页后，调用 agent_rest 或回合正常结束时会自动清掉读取前的未读计数与早期提醒，读取开始后新到的消息保留为未读；带 messageId 查旧页只确认实际返回的队列条目。每条消息正文最多返回 1000 字符（超出时附带尾段 tail）；需查超长消息全文可用 qq_get_message_detail。',
   {
     key: z.string().describe('目标 QQ 会话 key，格式 group:群号 或 private:QQ号'),
     messageId: z.union([z.number(), z.string()]).optional().describe('历史锚点：id:<QQ消息ID> 或 seq:<本地序号>（带 @缓存标识时完整保留）；省略时从最新记录开始'),

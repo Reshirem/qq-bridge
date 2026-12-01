@@ -2277,6 +2277,194 @@ for (const kind of ['slang', 'sticker']) {
   });
 }
 document.getElementById('slangNew').addEventListener('click', () => selectKnowledge('slang', null));
+
+// ── 人物画像管理（按 QQ 号跨群认人） ──────────────────────────────────────────
+const peopleState = { items: [], allItems: [], offset: 0, total: 0, ownerQQ: '', selected: null, request: 0 };
+function personDisplayLabel(p) {
+  return p.name || p.qqNickname || Object.values(p.groupCards || {})[0]?.card || (p.userIds && p.userIds[0]) || p.id;
+}
+function renderPeopleMergeOptions(selected) {
+  const box = document.getElementById('peopleMergeBox');
+  const sel = document.getElementById('peopleMergeSource');
+  if (!selected) {
+    box.hidden = true;
+    sel.innerHTML = '';
+    return;
+  }
+  const candidates = (peopleState.items || []).filter(p => p.id !== selected.id);
+  box.hidden = candidates.length === 0;
+  sel.innerHTML = candidates.map(p => {
+    const label = `${personDisplayLabel(p)}（QQ: ${(p.userIds || []).join(', ')}）`;
+    return `<option value="${esc(p.id)}">${esc(label)}</option>`;
+  }).join('');
+}
+function selectPerson(person) {
+  peopleState.selected = person || null;
+  document.getElementById('peopleEditorTitle').textContent = person ? `编辑人物：${personDisplayLabel(person)}` : '新增人物';
+  document.getElementById('peopleUserIds').value = person ? (person.userIds || []).join(', ') : '';
+  document.getElementById('peopleName').value = person?.name || '';
+  document.getElementById('peopleRelation').value = person?.relation || '';
+  document.getElementById('peopleAliases').value = person ? (person.aliases || []).join(', ') : '';
+  document.getElementById('peopleImpression').value = person?.impression || '';
+  document.getElementById('peopleConfirmed').checked = Boolean(person?.confirmed);
+  document.getElementById('peopleDelete').disabled = !person;
+  document.getElementById('peopleActionStatus').textContent = '';
+  const metaLines = [];
+  if (person) {
+    if (peopleState.ownerQQ && (person.userIds || []).includes(peopleState.ownerQQ)) {
+      metaLines.push(`身份标记：已匹配配置 ownerQQ（${peopleState.ownerQQ}）`);
+    }
+    const sourceLabel = person.source === 'manual' ? '控制台编辑'
+      : (person.source === 'agent' ? '角色记录' : (person.source === 'learned' ? '后台学得' : '自动沉淀'));
+    metaLines.push(`来源：${sourceLabel} · 出现次数：${person.seenCount || 0}`);
+    if (person.qqNickname) metaLines.push(`QQ 主昵称：${person.qqNickname}`);
+    const cards = Object.entries(person.groupCards || {});
+    if (cards.length) {
+      metaLines.push('见过的各群名片：');
+      for (const [gKey, info] of cards) {
+        const at = info?.seenAt ? `（${new Date(info.seenAt).toLocaleString()}）` : '';
+        metaLines.push(`  - ${gKey}：${info?.card || ''}${at}`);
+      }
+    } else {
+      metaLines.push('见过的各群名片：暂无');
+    }
+    if (person.lastSeenAt) metaLines.push(`最近活跃：${new Date(person.lastSeenAt).toLocaleString()}`);
+    if (person.updatedAt) metaLines.push(`最近更新：${new Date(person.updatedAt).toLocaleString()}`);
+  }
+  document.getElementById('peopleMeta').textContent = metaLines.length ? metaLines.join('\n') : '暂无记录（保存或收到该 QQ 消息后自动沉淀）';
+  renderPeopleMergeOptions(person);
+  document.querySelectorAll('#peopleRecords [data-person-index]').forEach(btn => {
+    const item = peopleState.items[Number(btn.dataset.personIndex)];
+    btn.classList.toggle('active', Boolean(person && item && item.id === person.id));
+  });
+}
+async function refreshPeople(resetOffset = false) {
+  if (resetOffset) peopleState.offset = 0;
+  const reqId = ++peopleState.request;
+  const query = document.getElementById('peopleQuery').value.trim();
+  const filter = document.getElementById('peopleFilter').value;
+  const params = new URLSearchParams({ offset: String(peopleState.offset), limit: '30' });
+  if (query) params.set('q', query);
+  if (filter === 'named') params.set('onlyNamed', '1');
+  if (filter === 'confirmed') params.set('confirmedOnly', '1');
+  const listEl = document.getElementById('peopleRecords');
+  const summaryEl = document.getElementById('peopleSummary');
+  try {
+    const data = await consoleApiResult(`/api/people?${params.toString()}`);
+    if (reqId !== peopleState.request) return;
+    peopleState.items = Array.isArray(data.items) ? data.items : [];
+    peopleState.total = Number(data.total) || 0;
+    peopleState.ownerQQ = String(data.ownerQQ || '');
+    summaryEl.textContent = `共 ${data.totalAll ?? peopleState.total} 位记录（已记画像 ${data.namedCount ?? 0} · 已确认锁定 ${data.confirmedCount ?? 0}）`;
+    listEl.innerHTML = peopleState.items.map((p, index) => {
+      const selected = peopleState.selected?.id === p.id;
+      const isOwner = peopleState.ownerQQ && (p.userIds || []).includes(peopleState.ownerQQ);
+      const badges = [];
+      if (isOwner) badges.push('ownerQQ');
+      if (p.confirmed) badges.push('已锁定');
+      if ((p.userIds || []).length > 1) badges.push(`${p.userIds.length}个号`);
+      const subParts = [`QQ: ${(p.userIds || []).join(', ')}`];
+      if (p.relation) subParts.push(p.relation);
+      if ((p.aliases || []).length) subParts.push(`外号：${p.aliases.slice(0, 4).join('、')}`);
+      const cardList = Object.values(p.groupCards || {}).map(c => c?.card).filter(Boolean);
+      if (cardList.length) subParts.push(`名片：${cardList.slice(0, 3).join(' / ')}`);
+      return `<button type="button" class="knowledge-record${selected ? ' active' : ''}" data-person-index="${index}"><strong>${esc(personDisplayLabel(p))}${badges.length ? ` <span class="meta">[${esc(badges.join(' · '))}]</span>` : ''}</strong><span class="meta">${esc(subParts.join(' · '))}</span></button>`;
+    }).join('') || '<p class="meta">暂无人物画像记录。</p>';
+    const from = peopleState.total ? peopleState.offset + 1 : 0;
+    const to = Math.min(peopleState.total, peopleState.offset + peopleState.items.length);
+    document.getElementById('peoplePage').textContent = peopleState.total ? `${from}-${to} / ${peopleState.total}` : '0 / 0';
+    document.getElementById('peoplePrevious').disabled = peopleState.offset <= 0;
+    document.getElementById('peopleNext').disabled = peopleState.offset + peopleState.items.length >= peopleState.total;
+    if (peopleState.selected) {
+      const refreshed = peopleState.items.find(p => p.id === peopleState.selected.id);
+      if (refreshed) selectPerson(refreshed);
+    }
+  } catch (error) {
+    if (reqId !== peopleState.request) return;
+    summaryEl.textContent = `加载人物画像失败：${error.message}`;
+    listEl.innerHTML = '';
+  }
+}
+document.getElementById('peopleNew').addEventListener('click', () => selectPerson(null));
+document.getElementById('peopleSearch').addEventListener('click', () => refreshPeople(true));
+document.getElementById('peopleFilter').addEventListener('change', () => refreshPeople(true));
+document.getElementById('peopleQuery').addEventListener('keydown', event => { if (event.key === 'Enter') refreshPeople(true); });
+document.getElementById('peopleRecords').addEventListener('click', event => {
+  const button = event.target.closest('[data-person-index]');
+  if (button) selectPerson(peopleState.items[Number(button.dataset.personIndex)]);
+});
+document.getElementById('peoplePrevious').addEventListener('click', () => {
+  peopleState.offset = Math.max(0, peopleState.offset - 30);
+  refreshPeople();
+});
+document.getElementById('peopleNext').addEventListener('click', () => {
+  if (peopleState.offset + peopleState.items.length < peopleState.total) {
+    peopleState.offset += 30;
+    refreshPeople();
+  }
+});
+document.getElementById('peopleSave').addEventListener('click', async () => {
+  const btn = document.getElementById('peopleSave');
+  const status = document.getElementById('peopleActionStatus');
+  btn.disabled = true;
+  status.textContent = '保存中…';
+  try {
+    const body = {
+      id: peopleState.selected?.id || '',
+      userIds: document.getElementById('peopleUserIds').value,
+      name: document.getElementById('peopleName').value,
+      relation: document.getElementById('peopleRelation').value,
+      aliases: document.getElementById('peopleAliases').value,
+      impression: document.getElementById('peopleImpression').value,
+      confirmed: document.getElementById('peopleConfirmed').checked,
+    };
+    const data = await consoleApiResult('/api/people', 'POST', body);
+    selectPerson(data.person);
+    status.textContent = '已保存';
+    await refreshPeople();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+document.getElementById('peopleDelete').addEventListener('click', async () => {
+  const selected = peopleState.selected;
+  if (!selected || !confirm(`删除「${personDisplayLabel(selected)}」（QQ: ${(selected.userIds || []).join(', ')}）的人物画像？`)) return;
+  const btn = document.getElementById('peopleDelete');
+  const status = document.getElementById('peopleActionStatus');
+  btn.disabled = true;
+  try {
+    await consoleApiResult('/api/people/delete', 'POST', { id: selected.id });
+    selectPerson(null);
+    status.textContent = '已删除';
+    await refreshPeople(true);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    btn.disabled = !peopleState.selected;
+  }
+});
+document.getElementById('peopleMergeBtn').addEventListener('click', async () => {
+  const target = peopleState.selected;
+  const sourceId = document.getElementById('peopleMergeSource').value;
+  if (!target || !sourceId) return;
+  const source = peopleState.items.find(p => p.id === sourceId);
+  if (!confirm(`确定将「${source ? personDisplayLabel(source) : sourceId}」合并到「${personDisplayLabel(target)}」？合并后双方 QQ 号、外号与群名片将归为同一人。`)) return;
+  const btn = document.getElementById('peopleMergeBtn');
+  const status = document.getElementById('peopleActionStatus');
+  btn.disabled = true;
+  try {
+    const data = await consoleApiResult('/api/people/merge', 'POST', { targetId: target.id, sourceId });
+    selectPerson(data.person);
+    status.textContent = '已合并为同一人';
+    await refreshPeople();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
 async function refreshStickerReviews() {
   const box = document.getElementById('stickerReviews');
   try {
@@ -2488,7 +2676,7 @@ marketEl('PackItems').addEventListener('click', event => {
 
 const consolePages = {
   overview: '运行总览', sessions: '主会话', persona: '人格与提示词', model: '模型设置', decision: '决策模型',
-  'social-v2': 'QQ 消息', 'qq-settings': '提醒与发送',
+  'social-v2': 'QQ 消息', people: '人物画像', 'qq-settings': '提醒与发送',
   memory: '长期记忆', 'memory-organizer': '整理任务', 'memory-settings': '记忆服务设置',
   learning: '后台学习', slang: '黑话记录', stickers: '聊天表情', 'market-stickers': '商城表情',
   usage: '令牌与花费', operations: '日志与反馈', maintenance: '诊断与维护', access: '访问设置',
@@ -3364,6 +3552,9 @@ async function loadPage(page, force = false) {
       break;
     case 'social-v2':
       jobs.push(refreshQQDashboard());
+      break;
+    case 'people':
+      jobs.push(refreshPeople());
       break;
     case 'qq-settings':
       if (loadForms) jobs.push(loadQQSettings(page));
