@@ -263,6 +263,7 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
             return json({ ok: true, pack });
           }
           case '/api/learning/status': return json({ ok: true, config: state.learning, sessions: { tracked: 4, cleanupBusy: false, dshReady: true }, running: false, pending: 12, runs: 4, words: state.slang.length, pictures: state.learnedStickers.length, dropped: 0 });
+          case '/api/dev/status': return json({ ok: true, enabled: true, worker: { pid: 4312, startedAt: timestamp, heartbeatAt: timestamp, alive: true }, model: 'opencode/deepseek-v4.1-flash-free', variant: 'max', counts: { pending: 0, running: 0, done: 4, failed: 0, cancelled: 0 }, total: 4, latest: null });
           case '/api/slang':
           case '/api/learning/stickers': {
             const collection = path === '/api/slang' ? state.slang : state.learnedStickers;

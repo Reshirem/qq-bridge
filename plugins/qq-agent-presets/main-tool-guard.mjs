@@ -39,11 +39,19 @@ export const MAIN_SESSION_COMMAND_TOOLS = Object.freeze(['pwsh', 'bash'])
 /** 默认档位（read-only）下交给 dev 子服务执行的工具。 */
 export const MAIN_SESSION_DENY_TOOLS = Object.freeze([...MAIN_SESSION_WRITE_TOOLS, ...MAIN_SESSION_COMMAND_TOOLS])
 
-const CONFIG_FILE = (() => {
+const DEFAULT_CONFIG_FILE = (() => {
   try {
     return fileURLToPath(new URL('../../config.json', import.meta.url))
   } catch { return '' }
 })()
+
+/** 支持测试通过 QQ_BRIDGE_CONFIG 指向临时配置，避免单测耦合宿主机真实 config.json。 */
+export function resolveConfigFile() {
+  const override = String(process.env.QQ_BRIDGE_CONFIG ?? '').trim()
+  return override || DEFAULT_CONFIG_FILE
+}
+
+let cachedConfig = { file: '', mtimeMs: -1, size: -1, deny: null }
 
 /** 解析档位；未知值退回默认，避免拼错就静默全放开。 */
 export function modeFromConfig(cfg) {
@@ -69,13 +77,25 @@ export function denyToolsFromConfig(cfg) {
   return [...MAIN_SESSION_DENY_TOOLS]
 }
 
-/** 每次读取都重新解析：用户在 WebUI/手改配置后无需重启 DSH 就会生效。 */
+/**
+ * 读取当前应拒绝的工具名单（按路径 + mtimeMs + size 轻量缓存，避免每次工具调用重复读盘/解析）：
+ *   - 收紧档位（如 full → read-only）或关闭 devAgent：守卫在下一次工具调用立即拦截，无需重启 DSH；
+ *   - 放宽档位（如 read-only → workspace-write / full）：因 agent/created 时 tools.restrict({ deny })
+ *     已将对应工具从该会话的 schema 中隐藏，需要重启 DSH 或新建会话才能让模型重新看到这些工具。
+ */
 export function currentDenyTools() {
-  if (!CONFIG_FILE) return [...MAIN_SESSION_DENY_TOOLS]
+  const file = resolveConfigFile()
+  if (!file) return [...MAIN_SESSION_DENY_TOOLS]
   try {
-    let text = fs.readFileSync(CONFIG_FILE, 'utf8')
+    const stat = fs.statSync(file)
+    if (cachedConfig.deny && cachedConfig.file === file && cachedConfig.mtimeMs === stat.mtimeMs && cachedConfig.size === stat.size) {
+      return [...cachedConfig.deny]
+    }
+    let text = fs.readFileSync(file, 'utf8')
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1)
-    return denyToolsFromConfig(JSON.parse(text))
+    const deny = denyToolsFromConfig(JSON.parse(text))
+    cachedConfig = { file, mtimeMs: stat.mtimeMs, size: stat.size, deny }
+    return [...deny]
   } catch {}
   return [...MAIN_SESSION_DENY_TOOLS]
 }

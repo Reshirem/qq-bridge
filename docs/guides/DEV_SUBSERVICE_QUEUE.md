@@ -17,6 +17,7 @@
 | 写入前端（控制台） | `src/bridge.js` 的 `/api/dev/*` | 控制台专用（带 `x-agent-token` 的智能体调用 403） |
 | 执行端 | `src/dev-worker.js` | 独立常驻进程，消费队列、调 opencode、重启、判活 |
 | 手动启动 | `dev-worker.bat` | 前台运行看实时输出；桥接启动时也会自动拉起 |
+| 停止旧实例 | `stop-dev-worker.bat` | 停掉当前 `dev-worker`（含前台守护窗）并清理锁文件；桥接开启自动拉起时会在 60 秒内自动拉起新版 |
 
 桥接在 `startDevWorkerWatch()` 里用 `detached + unref` 拉起子服务，并每分钟确认一次存活
 （`process.kill(pid, 0)`）。子服务自己持有 `state/dev-worker.lock` 单实例锁，
@@ -37,9 +38,8 @@
 `devAgent.enabled=false` 只停止 dev 子服务与队列消费，**不会**放开主会话权限：此时一律按
 `read-only` 拦截 `write`/`edit`/`apply_patch`/`pwsh`/`bash`，`mode: "full"` 与
 `denyTools: []` 都不能旁路。想恢复主会话直接改文件，必须先启用 devAgent 再调档位。
-执行期兜底是 `tools.guard`：每次工具调用都会重读 `config.json`，改配置不必重启 DSH；
-`tools.restrict` 只能遮蔽宿主继承的全局工具，preset 自己挂载的那几个靠 guard 拦，
-所以默认档位下它们仍会出现在工具列表里、调用被拒（返回一条指向 `mcp__dev__submit_plan` 的理由）。
+执行期兜底是 `tools.guard`（按 `config.json` 的 `mtimeMs` 轻量缓存）：**收紧**权限（如 `full` / `workspace-write` → `read-only`，或把 `devAgent.enabled` 设为 `false`）在下一次工具调用立即生效，无需重启 DSH；**放宽**权限（从 `read-only` 切回 `workspace-write` / `full`）则因为 `agent/created` 时 `tools.restrict({ deny })` 已把这些工具从会话 schema 中隐藏，需要重启 DSH 或新建会话才能让模型重新看到它们。
+若某些写类工具未被 `restrict` 遮住，调用时仍会被 `guard` 拒绝（返回一条指向 `mcp__dev__submit_plan` 的理由）。
 
 > **读工具是 preset 自带的，不是天上掉的**：`@deepseek-ai/dsh-web-app` 在宿主层
 > `disabled` 了 `tool-fs` / `tool-fs-search` / `tool-pwsh` / `tool-jobs`，工具面改由每个
@@ -67,8 +67,11 @@ state/
 ```
 
 不存在 `pending/` 与 `running/` 子目录：状态只在 JSON 的 `status` 字段里流转，
-避免 Windows 跨目录 rename 的原子性问题。结果与补丁默认保留 30 天
-（`devAgent.retentionDays`），worker 每 6 小时清理一次。
+避免 Windows 跨目录 rename 的原子性问题。结果、补丁、单任务日志（保留 `worker.log`）
+以及已终结（`done` / `failed` / `cancelled`）的历史任务默认保留 30 天
+（`devAgent.retentionDays`），worker 每 6 小时清理一次，绝不清理 `pending`/`running` 任务。
+若 worker 异常中断留下 `running` 任务，下次启动拿锁后会将其自动收敛为 `failed` 并补写结果与审计，
+释放队列上限和去重槽位。
 
 ## 3. 任务 schema（`state/dev-tasks/<id>.json`）
 
@@ -111,7 +114,7 @@ state/
   "id": "dev-20261201-101530-ab12",
   "status": "success",
   "startedAt": "…", "finishedAt": "…", "durationMs": 312000,
-  "opencode": { "cli": "…opencode-cli.exe", "model": "opencode/deepseek-v4.1-flash-free#high", "variant": "high",
+  "opencode": { "cli": "…opencode-cli.exe", "model": "opencode/deepseek-v4.1-flash-free", "variant": "high",
                 "sessionId": "ses_…", "exitCode": 0, "cost": 0, "tokens": { "input": 18200, "output": 4200 } },
   "changes": { "files": ["src/bridge.js"], "gitStat": " 1 file changed, …",
                "patchPath": "state/dev-patches/<id>.patch", "preGitStat": "…",
@@ -136,33 +139,30 @@ state/
 
 ## 5. 一次执行的真实顺序（`executeTask`）
 
-1. **记录起点**：给工作区拍「脏文件内容快照」（`snapshotDirty`）+ `git diff HEAD --stat` 与 `.pre.patch`。
-   任务开始前就存在的未提交改动记在 `changes.dirtyBefore`，**不算**本次任务产物。
-2. **交给 opencode**：`renderTaskPrompt(task)` 生成指令，`spawn` CLI：
-   `run <prompt> --format json [--session] [--model] [--agent] [--auto]`，
-   `cwd` 固定为仓库根（不传位置目录参数——`run` 的 message 是可变参数，位置目录会被当成消息的一部分）。
-3. **采集改动**：`changedSince(快照)` 只返回本次任务新增或**内容**发生变化的文件（只看内容，
-   不看 mtime；排除 `state/`），所以号主自己正在改的文件不会被误算。统计与 `.patch`
-   也只限定在这些文件上（新增的未跟踪文件单独列在 `changes.untracked`）。
-4. **离线校验**：改动过的 `.js/.mjs` 逐个 `node --check`；动了
+1. **记录起点**：用 `git -c core.quotePath=false status --porcelain -uall -z` 给工作区拍「脏文件内容快照」（`snapshotDirty`）并备份这些预脏文件的原内容，同时按需保存非空的 `.pre.patch`（回填 `prePatchPath`）。
+   任务开始前就存在的未提交改动记在 `changes.dirtyBefore`，**不算**本次任务产物，失败回滚时也只还原到任务前原样而非抹回 `HEAD`。
+2. **交给 opencode**：`renderTaskPrompt(task, { root })` 生成指令，`spawn` CLI：
+   `run <prompt> --format json [--session] [--model] [--agent] [--auto] [--file]`，
+   `cwd` 固定为仓库根；当 prompt 超过 10,000 字符时自动落盘到 `state/dev-logs/<id>.*.prompt.md` 并通过 `--file` 附带，避免触发 Windows 32,767 字符命令行上限。输出流式写入 `state/dev-logs/<id>.log` 并增量解析 JSONL。
+3. **采集改动**：`changedSince(快照)` 只返回本次任务新增、内容变化或被删改的文件（展开新建目录、兼容中文路径、排除 `state/`），统计与 `.patch` 也只限定在这些文件上。
+4. **离线校验**：改动过的全部 `.js/.mjs` 逐个 `node --check`；动了
    `dsh/agent-presets/**` 或 `plugins/qq-agent-presets/**` 时补跑
-   `node scripts/build-agent-preset-patches.mjs --check`；`checks.npmTest=true` 时再跑 `npm test`。
-5. **重启**：`task.restart === true`，或改动命中运行时代码
+   `node scripts/build-agent-preset-patches.mjs --check`；`checks.npmTest=true` 时再跑 `npm test`（失败收集 stdout + stderr）。
+5. **重启**：仅在离线校验通过且满足 `task.restart === true` 或命中运行时代码
    （`src/`、`plugins/`、`dsh/`、`scripts/`、`start.bat`、`restart.bat`、`package.json`、`config.example.json`）
-   就执行 `restart.bat`。`restart.bat` 只杀 `node …bridge.js`，不含 `dev-worker.js`，
-   所以 worker 与它正在跑的 opencode 都不受影响。
+   时以非交互环境变量（`QQ_BRIDGE_NONINTERACTIVE=1`）执行 `restart.bat`；校验失败时跳过重启以免把在线桥接打入重启循环。
+   `restart.bat` 只重启 `qq-bridge` 不重启 DSH，因此改动 `dsh/` 或 `plugins/` 时健康结果会附带提醒需另行重启 DSH。
 6. **健康基线**（顺序即用户规定的判定顺序）：
-   1. `GET /api/status`（带 `x-console-token`）：桥接是否起来（`runtime === 'autonomous'`）；
-   2. 同源 `GET /api/console/desktop-agent`：`dshReady`、`sessionId`、`running`、`lifecycle`
-      —— 经桥接判断 DSH 是否正常工作；
+   1. 若执行过重启，先要求重启脚本退出码为 0，再轮询 `GET /api/status`（带 `x-console-token`）确认新桥接进程已接管（`pid` / `startedAt` 与重启前不同且 `runtime === 'autonomous'`）；
+   2. 同源 `GET /api/console/desktop-agent`：要求 HTTP 200、`dshReady === true`、`presetAvailable !== false` 且无 `error`；
    3. 两项都通过才算 `health.ok`；轮询到 `restart.waitReadyMs`（默认 180s）为止。
-7. **模型复核**：带着 diffStat、校验输出与健康证据，用 `--session <同一个 session>` 续问
-   opencode，要求它只输出一个 JSON 判定。判定的最终业务口径以它为主。
-8. **基线兜底**：模型说通过但 `health.ok !== true` ⇒ 强制改判失败
-   （「以免 opencode 撒手不管」）。模型没给可解析判定 ⇒ `verdict.source = 'baseline'`，
-   但**不**因此自动算通过，交给主会话/号主确认。
-9. **收尾**：写结果、把任务置为 `done/failed`、追加审计；`rollback.auto=true` 且失败时
-   用 `git checkout -- <本次改动文件>` 还原（未跟踪文件直接删除）。
+7. **只读复核**：带着 diffStat、校验输出与健康证据，用 `--session <同一个 session>` 续问
+   opencode，要求它仅做只读复核并输出 JSON 判定；同时对比复核前后工作区快照，若模型越界修改了文件，将合并进改动集、重跑校验并强制判失败。
+8. **硬门禁兜底**：阶段 1 失败、离线校验未通过、复核轮越界改文件、或 `health.ok !== true` 时，
+   即使模型输出 `passed: true` 也一律强制改判失败。模型没给可解析判定 ⇒ `verdict.source = 'baseline'`，
+   同样不自动算通过，交给主会话/号主确认。
+9. **收尾**：写结果、把任务置为 `done/failed`、追加审计；`rollback.auto=true` 且失败时，
+   任务前已脏的文件按备份恢复原样，本次新改的跟踪文件 `git checkout --`，本次新增未跟踪文件删除。
 
 ## 6. 与 opencode CLI 的对接细节（已实测）
 
@@ -224,17 +224,16 @@ $cli = "$env:LOCALAPPDATA\Programs\ai.opencode.desktop\resources\opencode-cli.ex
 
 ## 8. 故障与运维
 
-* **worker 没消费**：`GET /api/dev/status` 看 `worker.alive`；为 false 时跑 `dev-worker.bat`
-  或重启桥接（桥接会自动拉起）。看 `state/dev-logs/worker.log`。
+* **worker 没消费 / 改完代码想切新版 worker**：`GET /api/dev/status` 看 `worker.alive`；双击 `stop-dev-worker.bat` 停掉旧实例即可，桥接会在 60 秒内自动拉起新版（想前台看实时输出再跑 `dev-worker.bat`）。看 `state/dev-logs/worker.log`。
 * **任务一直 pending**：多半是 `devAgent.enabled=false` 或 worker 的 opencode CLI 路径不对。
   注意关闭开关只停子服务与队列消费，主会话仍按 `read-only` 拦截写类工具，不会因此拿回直接改文件的能力。
 * **改坏了想回退**：`state/dev-patches/<id>.patch` 里是本次全部改动，`git apply -R` 即还原；
   想让它以后自动回滚就设 `devAgent.rollback.auto=true`。
 * **不想让子服务重启桥接**：`devAgent.restart.enabled=false`；任务仍会做一次只读健康检查。
-* **换了模型但任务还用旧的**：已入队的任务用的是**入队时**的 `task.model` / `task.variant`（没写就是当时的配置默认）。
-  改完 `devAgent.worker.{model,variant}` 只影响之后入队的任务；想立刻换掉在途任务就先 `POST /api/dev/task/cancel`。
+* **换了模型但任务还用旧的**：入队时显式指定了 `task.model` / `task.variant` 的任务会固定按任务字段跑；
+  未指定这两项的 `pending` 任务在开始执行时读取最新 `config.json`。想撤回指定了旧模型的在途任务请先 `POST /api/dev/task/cancel`。
 * **报 `Variant unavailable for provider/model: xxx`**：档位不属于这个模型（或名字拼错）。
   控制台换模型后重选一次档位即可；`GET /api/dev/models` 里每个模型的 `variants` 就是它能用的档。
-* **主会话想恢复直接改文件**：把 `devAgent.mainSession.mode` 改成 `workspace-write`
-  （可改文件、仍禁命令）或 `full`，也可以直接用 `denyTools` 列名单（无需重启 DSH，
-  守卫每次调用都重新读配置）。
+* **主会话想恢复直接改文件**：先确保 `devAgent.enabled` 不为 `false`，再把 `devAgent.mainSession.mode` 改成 `workspace-write`
+  （可改文件、仍禁命令）或 `full`，或直接用 `denyTools` 列名单；因 `read-only` 创建会话时已用 `tools.restrict` 隐藏写类工具，
+  放宽档位后需重启 DSH 或新建会话才能重新看到这些工具（反过来收紧档位或关闭 `devAgent` 则无需重启 DSH，下一次调用即拦截）。

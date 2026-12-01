@@ -10,9 +10,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { normalizeModelId, normalizeVariant } from './dev-models.js';
+
+export { normalizeModelId, normalizeVariant };
 
 export const DEV_TASK_STATUSES = Object.freeze(['pending', 'running', 'done', 'failed', 'cancelled']);
 export const DEV_ACTIVE_STATUSES = Object.freeze(['pending', 'running']);
+export const DEV_TERMINAL_STATUSES = Object.freeze(['done', 'failed', 'cancelled']);
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9-]{7,63}$/;
 const TITLE_MAX = 120;
@@ -20,11 +24,6 @@ const PLAN_MAX_BYTES = 64 * 1024;
 const PROMPT_MAX_BYTES = 8 * 1024;
 const CONTEXT_FILE_MAX = 40;
 const ACCEPTANCE_MAX = 20;
-const MODEL_MAX = 160;
-const VARIANT_MAX = 32;
-/** 思考档 id（opencode 的 `model#variant`，例如 high / xhigh / minimal）。 */
-const VARIANT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 
 /** Windows 上 rename 覆盖正被打开的目标会 EPERM；退避重试几次再放弃。 */
 function renameWithRetry(from, to, attempts = 4) {
@@ -88,6 +87,30 @@ export function devPaths(root) {
   };
 }
 
+/** 检查进程 PID 是否仍存活（Windows 上无权访问其它用户进程会抛 EPERM，也视为存活）。 */
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+/** 读取单实例 worker 锁并核对进程是否存活（bridge / mcp-dev / dev-worker 共用）。 */
+export function readWorkerLock(root) {
+  const lock = readJson(devPaths(root).workerLock);
+  if (!lock || typeof lock !== 'object') return null;
+  const pid = Number(lock.pid);
+  return {
+    pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+    startedAt: typeof lock.startedAt === 'string' ? lock.startedAt : null,
+    heartbeatAt: typeof lock.heartbeatAt === 'string' ? lock.heartbeatAt : null,
+    alive: isPidAlive(pid),
+  };
+}
+
 export function isValidTaskId(id) {
   return typeof id === 'string' && TASK_ID_RE.test(id);
 }
@@ -106,33 +129,15 @@ export function nextTaskId(now = new Date(), existing = new Set()) {
 
 export function dedupKeyFor({ title, planMarkdown, prompt, model, variant }) {
   // 模型与思考档也算去重依据：同一份 plan 换更理解/更便宜的模型、或换个思考档再提一次，
-  // 应该是新任务而不是被旧任务吞掉。
-  const basis = `${trimText(title, TITLE_MAX)}\n${String(planMarkdown ?? '')}\n${trimText(prompt, PROMPT_MAX_BYTES)}\n${String(model ?? '')}\n${String(variant ?? '')}`;
+  // 应该是新任务而不是被旧任务吞掉；用 JSON 序列化避免字段内换行带来边界歧义。
+  const basis = JSON.stringify([
+    trimText(title, TITLE_MAX),
+    String(planMarkdown ?? ''),
+    trimText(prompt, PROMPT_MAX_BYTES),
+    String(model ?? ''),
+    String(variant ?? ''),
+  ]);
   return crypto.createHash('sha256').update(basis, 'utf8').digest('hex');
-}
-
-/**
- * 规范化 opencode 模型 id（`provider/model`）。空串表示「用 opencode 默认」。
- * 只做形状校验：真实是否存在由 opencode 自己判断，这里不硬编码任何模型名。
- */
-export function normalizeModelId(value) {
-  const raw = String(value ?? '').trim();
-  if (!raw) return '';
-  if (raw.length > MODEL_MAX) throw new Error(`model 超过 ${MODEL_MAX} 字符上限`);
-  if (!MODEL_RE.test(raw)) throw new Error(`model 格式应为 provider/model（例如 opencode/deepseek-v4.1-flash-free）：${raw}`);
-  return raw;
-}
-
-/**
- * 规范化 opencode 思考档（`--model provider/model#variant` 的 `#` 之后那段）。
- * 空串表示「用该模型自己的默认档」；只校验形状，档位是否存在交给 opencode 判断。
- */
-export function normalizeVariant(value) {
-  const raw = String(value ?? '').trim();
-  if (!raw) return '';
-  if (raw.length > VARIANT_MAX) throw new Error(`variant 超过 ${VARIANT_MAX} 字符上限`);
-  if (!VARIANT_RE.test(raw)) throw new Error(`variant 格式不对（例如 high / xhigh / minimal）：${raw}`);
-  return raw;
 }
 
 /**
@@ -157,7 +162,7 @@ export function normalizeTaskInput(input, context) {
     ? [...new Set(source.contextFiles
       .filter((item) => typeof item === 'string' && item.trim())
       .map((item) => item.trim().replace(/\\/g, '/'))
-      .filter((item) => !path.isAbsolute(item) && !item.split('/').includes('..'))
+      .filter((item) => !path.isAbsolute(item) && !/^[A-Za-z]:/.test(item) && !item.split('/').includes('..'))
       .map((item) => item.replace(/^\.\//, '')))]
       .slice(0, CONTEXT_FILE_MAX)
     : [];
@@ -176,7 +181,16 @@ export function normalizeTaskInput(input, context) {
   const model = normalizeModelId(source.model);
   const variant = normalizeVariant(source.variant);
 
-  const id = isValidTaskId(source.id) ? source.id : nextTaskId(now, context?.existingIds ?? new Set());
+  const existingIds = context?.existingIds ?? new Set();
+  let id;
+  if (source.id !== undefined && source.id !== null && String(source.id).trim() !== '') {
+    const rawId = String(source.id).trim();
+    if (!isValidTaskId(rawId)) throw new Error(`任务 id 不合法：${rawId}`);
+    if (existingIds.has(rawId)) throw new Error(`任务 id 已存在：${rawId}`);
+    id = rawId;
+  } else {
+    id = nextTaskId(now, existingIds);
+  }
   return {
     id,
     title,
@@ -228,6 +242,12 @@ export function writeResult(root, result) {
   return result;
 }
 
+function compareIsoDesc(a, b) {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa === sb ? 0 : (sb > sa ? 1 : -1);
+}
+
 /** 列出任务（新任务在前）；`status` 可传单个状态或状态数组。 */
 export function listTasks(root, { status, limit = 20 } = {}) {
   const wanted = status ? new Set(Array.isArray(status) ? status : [status]) : null;
@@ -238,8 +258,25 @@ export function listTasks(root, { status, limit = 20 } = {}) {
     if (wanted && !wanted.has(task.status)) continue;
     tasks.push(task);
   }
-  tasks.sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+  tasks.sort((a, b) => compareIsoDesc(a.createdAt, b.createdAt));
   return tasks.slice(0, Math.max(1, Math.min(200, Number(limit) || 20)));
+}
+
+/** 统计全部任务状态与最新一条（不受 listTasks 200 条截断影响）。 */
+export function queueSummary(root) {
+  const counts = Object.fromEntries(DEV_TASK_STATUSES.map((status) => [status, 0]));
+  let total = 0;
+  let latest = null;
+  for (const id of listTaskFiles(root)) {
+    const task = readTask(root, id);
+    if (!task) continue;
+    total += 1;
+    counts[task.status] = (counts[task.status] ?? 0) + 1;
+    if (!latest || compareIsoDesc(latest.createdAt, task.createdAt) > 0) {
+      latest = task;
+    }
+  }
+  return { counts, total, latest };
 }
 
 /** 待执行任务按「优先级高 → 创建早」排序。 */
@@ -247,7 +284,7 @@ export function pendingTasks(root) {
   return listTasks(root, { status: 'pending', limit: 200 })
     .slice()
     .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0)
-      || String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')));
+      || compareIsoDesc(b.createdAt, a.createdAt));
 }
 
 /**
@@ -288,6 +325,7 @@ export function claimTask(root, id, { workerId = `pid-${process.pid}`, now = new
 
 /** 把任务标记为终态并附上结果文件引用。 */
 export function finishTask(root, id, status, { now = new Date(), resultStatus = status, error = '' } = {}) {
+  if (!DEV_TASK_STATUSES.includes(status)) throw new Error(`任务状态不合法：${status}`);
   const task = readTask(root, id);
   if (!task) return null;
   const updated = {
@@ -298,6 +336,45 @@ export function finishTask(root, id, status, { now = new Date(), resultStatus = 
     ...(error ? { error: trimText(error, 2000) } : {}),
   };
   return writeTask(root, updated);
+}
+
+/**
+ * 单实例 worker 启动（或接管残留锁）时回收上一次异常中断遗留的 `running` 任务：
+ * 不自动重跑（仓库可能已被改到一半），而是显式收敛为 `failed` 并补写结果与审计，
+ * 释放 `maxActive` 配额和 `dedupKey` 去重，方便人工或主会话核对现状后重提。
+ */
+export function recoverStaleRunningTasks(root, {
+  now = new Date(),
+  reason = 'dev worker 在执行该任务期间异常退出或被中断，已自动收敛；请检查工作区后按需重新提交',
+} = {}) {
+  const recovered = [];
+  for (const id of listTaskFiles(root)) {
+    const task = readTask(root, id);
+    if (!task || task.status !== 'running') continue;
+    const finishedAt = now.toISOString();
+    if (!readResult(root, id)) {
+      writeResult(root, {
+        id: task.id,
+        title: task.title,
+        status: 'failed',
+        startedAt: task.startedAt ?? finishedAt,
+        finishedAt,
+        error: reason,
+        verdict: {
+          passed: false,
+          source: 'baseline',
+          summary: reason,
+          reasons: [reason],
+          risks: ['上一次执行可能已在工作区留下部分未提交改动，重提前请先检查 git status'],
+          followUp: ['核对工作区状态后决定继续或重新提交任务'],
+        },
+      });
+    }
+    finishTask(root, id, 'failed', { now, resultStatus: 'failed', error: reason });
+    appendAudit(root, { actor: 'dev-worker', action: 'recover', id, reason });
+    recovered.push(id);
+  }
+  return recovered;
 }
 
 export function cancelTask(root, id, { now = new Date() } = {}) {
@@ -318,29 +395,46 @@ export function appendAudit(root, entry) {
   } catch {}
 }
 
-/** 保留最近 N 天结果与补丁，避免 state/ 无限增长。 */
+/**
+ * 保留最近 N 天结果、补丁、单任务日志与已终结任务文件，避免 state/ 无限增长。
+ * 绝不删除 worker.log，也绝不删除 pending/running 的在途任务。
+ */
 export function pruneResults(root, { retentionDays = 30, now = Date.now() } = {}) {
   if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
   const cutoff = now - retentionDays * 24 * 60 * 60 * 1000;
+  const paths = devPaths(root);
   let removed = 0;
-  for (const dir of [devPaths(root).results, devPaths(root).patches]) {
+  for (const dir of [paths.results, paths.patches, paths.logs]) {
     let names;
     try { names = fs.readdirSync(dir); } catch { continue; }
     for (const name of names) {
+      if (dir === paths.logs && name === 'worker.log') continue;
       const file = path.join(dir, name);
       try {
         const stat = fs.statSync(file);
-        if (stat.mtimeMs < cutoff) { fs.unlinkSync(file); removed += 1; }
+        if (stat.isFile() && stat.mtimeMs < cutoff) { fs.unlinkSync(file); removed += 1; }
       } catch {}
     }
+  }
+  for (const id of listTaskFiles(root)) {
+    const file = path.join(paths.tasks, `${id}.json`);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.mtimeMs >= cutoff) continue;
+      const task = readTask(root, id);
+      if (!task || !DEV_TERMINAL_STATUSES.includes(task.status)) continue;
+      fs.unlinkSync(file);
+      removed += 1;
+    } catch {}
   }
   return removed;
 }
 
 /** 由任务生成交给 opencode 的完整指令文本（plan 原样透传，不重写）。 */
-export function renderTaskPrompt(task) {
+export function renderTaskPrompt(task, { root } = {}) {
+  const repoRoot = String(root ?? '').trim() || 'C:\\DSHQQ\\qq-bridge';
   const lines = [];
-  lines.push('你在这台 Windows 机器上的 qq-bridge 仓库里执行一项编程任务。仓库根：C:\\DSHQQ\\qq-bridge');
+  lines.push(`你在这台 Windows 机器上的 qq-bridge 仓库里执行一项编程任务。仓库根：${repoRoot}`);
   lines.push('');
   lines.push(`【任务】${task.title}`);
   if (task.prompt) {
@@ -371,10 +465,10 @@ export function renderTaskPrompt(task) {
   return lines.join('\n');
 }
 
-/** 交给 opencode 做最终判定的复核指令（第二轮，同 session）。 */
+/** 交给 opencode 做最终判定的复核指令（第二轮，同 session，只读复核）。 */
 export function renderVerdictPrompt(task, evidence) {
   const lines = [];
-  lines.push('刚才这轮改动已经落地。下面是机器侧采集到的客观证据，请你作为执行方负责人复核，并给最终判定。');
+  lines.push('刚才这轮改动已经落地并完成了机器侧校验与健康检查。下面是客观证据，请你作为执行方负责人做只读复核，并给出最终判定。');
   lines.push('');
   lines.push(`【任务】${task.title}`);
   lines.push('');
@@ -389,7 +483,7 @@ export function renderVerdictPrompt(task, evidence) {
   lines.push('');
   lines.push('【要求】');
   lines.push('- 判断这次改动是否真正完成了任务、是否可能让桥接或 DSH 起不来、是否还有明显遗漏。');
-  lines.push('- 如果需要，你可以继续修改代码把它修到能跑；改完再给判定。');
+  lines.push('- 本轮仅作只读复核，不要再修改任何仓库文件；如发现遗漏、报错或未修好，请在判定里设 passed 为 false 并在 reasons / followUp 写明。');
   lines.push('- 最后只输出一个 JSON 对象（不要代码块、不要多余文字），字段：');
   lines.push('  {"passed": true|false, "summary": "一句话结论", "reasons": ["..."], "risks": ["..."], "followUp": ["..."]}');
   return lines.join('\n');

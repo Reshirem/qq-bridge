@@ -9,11 +9,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PRESETS_DIR = path.join(ROOT, 'dsh', 'agent-presets');
+
+// 隔离本地真实 config.json：即使号主把宿主机切到 workspace-write / full，离线单测也始终测确定态。
+const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-main-guard-'));
+const isolatedConfig = path.join(isolatedDir, 'config.json');
+fs.writeFileSync(isolatedConfig, JSON.stringify({ devAgent: { enabled: true, mainSession: { mode: 'read-only' } } }), 'utf8');
+const prevConfigEnv = process.env.QQ_BRIDGE_CONFIG;
+process.env.QQ_BRIDGE_CONFIG = isolatedConfig;
+test.after(() => {
+  if (prevConfigEnv === undefined) delete process.env.QQ_BRIDGE_CONFIG;
+  else process.env.QQ_BRIDGE_CONFIG = prevConfigEnv;
+  try { fs.rmSync(isolatedDir, { recursive: true, force: true }); } catch {}
+});
 
 /** 唯一全局运行时使用的 preset。 */
 const GLOBAL_AGENT_PRESETS = ['desktop-agent'];

@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,8 @@ import { NodeApiClient, unwrap } from '../src/dsh-client.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-agent-tool-surface-'));
+const fixtureConfig = path.join(temp, 'fixture-config.json');
+fs.writeFileSync(fixtureConfig, JSON.stringify({ devAgent: { enabled: true, mainSession: { mode: 'read-only' } } }), 'utf8');
 const executable = process.env.DSH_DESKTOP_EXECUTABLE || path.join(process.env.LOCALAPPDATA, 'Programs/DeepSeek Harness/DeepSeek Harness.exe');
 const cli = process.env.DSH_CLI_ENTRY || path.join(path.dirname(executable), 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js');
 
@@ -29,8 +31,8 @@ const cli = process.env.DSH_CLI_ENTRY || path.join(path.dirname(executable), 're
  * mcp__dev__* 依赖 profile 的 mcp-dev 注册（都在真实 profile 里，不在这个临时 profile 里）。
  */
 const REQUIRED = ['read', 'read_image', 'glob', 'grep', 'web_fetch', 'job_list'];
-/** preset 自挂的写类工具会被 restrict 之外的手段拦；这里只断言 list 里存在写类工具时守卫仍然拒绝调用。 */
-const GUARDED = ['write'];
+/** read-only 档位下调用会被守卫拒绝的写类工具。 */
+const GUARDED_TOOL = 'write';
 
 const requests = [];
 let nextToolCall = null;
@@ -91,7 +93,7 @@ try {
     .filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
   child = spawn(executable, ['--expose-internals', cli, '--profile', 'web', '--patch', patchFile, '--no-open', '--host', '127.0.0.1', '--port', '0'], {
     cwd: temp,
-    env: { ...env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: path.join(temp, 'home'), QQ_FIXTURE_MODEL_KEY: 'fixture' },
+    env: { ...env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: path.join(temp, 'home'), QQ_FIXTURE_MODEL_KEY: 'fixture', QQ_BRIDGE_CONFIG: fixtureConfig },
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => { output = (output + data).slice(-32000); });
@@ -131,19 +133,22 @@ try {
   assert.ok(!tools.includes('apply_patch'), 'apply_patch 应在 preset 里关掉（applyPatch: false）');
 
   // 第二轮：让模型点名调用 write，确认守卫在真实分发链路上拒绝。
-  nextToolCall = { name: 'write', args: { file_path: path.join(workspaceDir, 'blocked.txt'), content: 'should not exist' } };
+  nextToolCall = { name: GUARDED_TOOL, args: { file_path: path.join(workspaceDir, 'blocked.txt'), content: 'should not exist' } };
   await prompt('fixture: 写个文件试试');
   for (let i = 0; i < 300 && !requests.some((item) => item.messages.includes('移交 dev 子服务')); i += 1) await delay(100);
   const denial = requests.find((item) => item.messages.includes('移交 dev 子服务'));
-  assert.ok(denial, `write 调用没有被守卫拒绝；最后一条请求：${requests.at(-1)?.messages.slice(0, 1200)}`);
+  assert.ok(denial, `${GUARDED_TOOL} 调用没有被守卫拒绝；最后一条请求：${requests.at(-1)?.messages.slice(0, 1200)}`);
   assert.ok(denial.messages.includes('submit_plan'), '拒绝理由要指向 mcp__dev__submit_plan');
   assert.equal(fs.existsSync(path.join(workspaceDir, 'blocked.txt')), false, 'read-only 档位下 write 不应真的落盘');
 
   console.log(`✓ desktop-agent 工具面：${tools.length} 个工具，含 ${REQUIRED.join(', ')}`);
   console.log('✓ read-only 档位：write 调用被守卫拒绝，文件没有落盘');
 } finally {
-  try { child?.kill(); } catch {}
-  try { await Promise.race([once(child, 'close'), delay(5000)]); } catch {}
-  try { modelServer.close(); } catch {}
+  try {
+    if (process.platform === 'win32' && child?.pid) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+    else child?.kill();
+  } catch {}
+  try { if (child) await Promise.race([once(child, 'close'), delay(5000)]); } catch {}
+  try { modelServer.closeAllConnections?.(); modelServer.close(); } catch {}
   try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
 }

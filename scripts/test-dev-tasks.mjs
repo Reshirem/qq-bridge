@@ -10,10 +10,21 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const mod = await import(pathToFileURL(path.join(ROOT, 'src', 'dev-tasks.js')).href);
+const mcpDev = await import(pathToFileURL(path.join(ROOT, 'src', 'mcp-dev.js')).href);
+const { bridgeHarness } = await import('./audit-bridge-harness.mjs');
 
-function tmpRoot() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-dev-'));
+const tempDirs = [];
+function tmpRoot(prefix = 'qq-bridge-dev-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
 }
+
+test.after(() => {
+  for (const dir of tempDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
 
 const PLAN = ['# 目标', '给 preset 增加只读工具放行。', '', '## 步骤', '1. 改 x', '2. 跑 npm test'].join('\n');
 
@@ -275,7 +286,7 @@ test('opencode 模型目录解析：忽略日志行与重复项', () => {
 test('CLI 解析：配置路径存在时优先，否则回退到默认命令名', () => {
   const fallback = modelsMod.resolveOpencodeCli('C:/nope/opencode.exe');
   assert.ok(fallback === 'opencode' || /opencode-cli\.exe$/.test(fallback), '不存在的配置路径要回退到本机安装或 PATH');
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-bridge-cli-'));
+  const temp = tmpRoot('qq-bridge-cli-');
   const fake = path.join(temp, 'opencode.exe');
   fs.writeFileSync(fake, '', 'utf8');
   assert.equal(modelsMod.resolveOpencodeCli(fake), fake);
@@ -345,4 +356,359 @@ test('思考档目录解析只留档位名，绝不带出 provider 凭据', () =
 
   assert.deepEqual(modelsMod.parseVariantCatalog('not json'), {});
   assert.deepEqual(modelsMod.parseVariantCatalog('{"data":[]}'), {});
+});
+
+test('显式传入重复任务 id 会被拒绝，避免覆盖在途或已完成任务', () => {
+  const root = tmpRoot();
+  const id = 'dev-20261201-120000-aa11';
+  mod.createTask(root, { id, title: '第一条', planMarkdown: `${PLAN}\n1` });
+  assert.throws(
+    () => mod.createTask(root, { id, title: '覆盖尝试', planMarkdown: `${PLAN}\n2` }),
+    /任务 id 已存在/,
+  );
+  assert.equal(mod.readTask(root, id).title, '第一条');
+  assert.throws(
+    () => mod.createTask(root, { id: '../escape', title: '越界', planMarkdown: PLAN }),
+    /任务 id 不合法/,
+  );
+});
+
+test('启动回收异常中断遗留的 running 任务，并释放去重与并发槽位', () => {
+  const root = tmpRoot();
+  const { task } = mod.createTask(root, { title: '中断任务', planMarkdown: PLAN }, { maxActive: 1 });
+  const claimed = mod.claimTask(root, task.id);
+  assert.equal(claimed.status, 'running');
+  // 未回收前，maxActive=1 无法提交新任务，同计划也被去重。
+  assert.throws(() => mod.createTask(root, { title: '新任务', planMarkdown: `${PLAN}\n新` }, { maxActive: 1 }), /上限/);
+
+  const recovered = mod.recoverStaleRunningTasks(root);
+  assert.deepEqual(recovered, [task.id]);
+  assert.equal(mod.readTask(root, task.id).status, 'failed');
+  assert.equal(mod.readResult(root, task.id).verdict.passed, false);
+
+  // 回收后同一份 plan 可重新提交，且不再受旧 running 占坑。
+  const resubmitted = mod.createTask(root, { title: '中断任务', planMarkdown: PLAN }, { maxActive: 1 });
+  assert.equal(resubmitted.created, true);
+  assert.notEqual(resubmitted.task.id, task.id);
+});
+
+test('过期清理同时覆盖结果、补丁、单任务日志与终态任务，绝不删 worker.log 与在途任务', () => {
+  const root = tmpRoot();
+  const paths = mod.devPaths(root);
+  const doneTask = mod.createTask(root, { title: '已完结', planMarkdown: `${PLAN}\ndone` }).task;
+  mod.finishTask(root, doneTask.id, 'done');
+  const pendingTask = mod.createTask(root, { title: '排队中', planMarkdown: `${PLAN}\npending` }).task;
+
+  fs.mkdirSync(paths.logs, { recursive: true });
+  const workerLog = path.join(paths.logs, 'worker.log');
+  const taskLog = path.join(paths.logs, `${doneTask.id}.log`);
+  fs.writeFileSync(workerLog, 'keep\n', 'utf8');
+  fs.writeFileSync(taskLog, 'old\n', 'utf8');
+
+  const past = (Date.now() - 45 * 24 * 60 * 60 * 1000) / 1000;
+  for (const file of [
+    path.join(paths.tasks, `${doneTask.id}.json`),
+    path.join(paths.tasks, `${pendingTask.id}.json`),
+    workerLog,
+    taskLog,
+  ]) {
+    fs.utimesSync(file, past, past);
+  }
+
+  const removed = mod.pruneResults(root, { retentionDays: 30 });
+  assert.equal(removed, 2, '应只清理过期终态任务和单任务日志');
+  assert.equal(fs.existsSync(path.join(paths.tasks, `${doneTask.id}.json`)), false);
+  assert.equal(fs.existsSync(taskLog), false);
+  assert.equal(fs.existsSync(workerLog), true, 'worker.log 绝不能被清理');
+  assert.equal(fs.existsSync(path.join(paths.tasks, `${pendingTask.id}.json`)), true, 'pending 任务绝不能被清理');
+});
+
+test('git 快照展开新建目录、兼容中文文件名，且回滚保留号主原有脏改动', () => {
+  const root = tmpRoot();
+  const run = (args) => spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd: root, encoding: 'utf8' });
+  assert.equal(run(['init', '-q']).status, 0);
+  fs.writeFileSync(path.join(root, 'shared.js'), 'const v = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(root, '中文说明.md'), '初始\n', 'utf8');
+  assert.equal(run(['add', '.']).status, 0);
+  assert.equal(run(['commit', '-q', '-m', 'init']).status, 0);
+
+  // 任务开始前号主已经修改了 shared.js 和 中文说明.md。
+  fs.writeFileSync(path.join(root, 'shared.js'), 'const v = 2; // user edit\n', 'utf8');
+  fs.writeFileSync(path.join(root, '中文说明.md'), '号主草稿\n', 'utf8');
+  const preDirty = worker.snapshotDirty(root);
+  const preBackups = worker.backupPreDirtyFiles(preDirty, root);
+  assert.ok(preDirty.has('shared.js'));
+  assert.ok(preDirty.has('中文说明.md'), '中文文件名必须能原样识别，不被八进制转义破坏');
+
+  // 任务继续改了 shared.js、中文说明.md，并在全新子目录里创建了 JS 文件。
+  fs.writeFileSync(path.join(root, 'shared.js'), 'const v = 3; // broken task edit\n', 'utf8');
+  fs.writeFileSync(path.join(root, '中文说明.md'), '号主草稿 + 任务改写\n', 'utf8');
+  fs.mkdirSync(path.join(root, 'src', 'newdir'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'src', 'newdir', 'added.js'), 'export const x = 1;\n', 'utf8');
+
+  const changed = worker.changedSince(preDirty, root);
+  assert.deepEqual(changed, ['shared.js', 'src/newdir/added.js', '中文说明.md'], '新建目录必须展开到具体文件路径');
+
+  // 回滚：预脏文件恢复到号主任务前的改动（不抹回 HEAD），新增未跟踪文件被删掉。
+  const outcome = worker.revertChangedFiles(changed, { preDirty, preBackups, root });
+  assert.deepEqual(outcome.skippedPreDirty, []);
+  assert.equal(fs.readFileSync(path.join(root, 'shared.js'), 'utf8'), 'const v = 2; // user edit\n');
+  assert.equal(fs.readFileSync(path.join(root, '中文说明.md'), 'utf8'), '号主草稿\n');
+  assert.equal(fs.existsSync(path.join(root, 'src', 'newdir', 'added.js')), false);
+});
+
+test('超长 prompt 自动落盘改走 --file，避免撞上 Windows 32K 命令行上限', () => {
+  const root = tmpRoot();
+  const promptFile = path.join(root, 'state', 'dev-logs', 'dev-20261201-120000-aa11.stage1.prompt.md');
+  const longPrompt = 'A'.repeat(worker.PROMPT_INLINE_MAX_CHARS + 500);
+  const prepared = worker.prepareOpencodeInvocation({ prompt: longPrompt, promptFile });
+  assert.equal(prepared.spilledFile, promptFile);
+  assert.deepEqual(prepared.files, [promptFile]);
+  assert.ok(prepared.prompt.length < 400);
+  assert.equal(fs.readFileSync(promptFile, 'utf8'), longPrompt);
+  const args = worker.buildOpencodeArgs({ prompt: prepared.prompt, files: prepared.files, model: 'opencode/x#high' });
+  assert.ok(args.includes('--file') && args.includes(promptFile));
+});
+
+test('单实例锁：存活进程阻断第二实例、残留死锁可接管、原子续期可读', () => {
+  const root = tmpRoot();
+  const lockFile = mod.devPaths(root).workerLock;
+  const first = worker.acquireWorkerLock(lockFile, { pid: process.pid, startedAt: '2026-12-01T00:00:00.000Z' });
+  assert.equal(first.ok, true);
+  // 模拟另一进程尝试抢锁：当前 process.pid 仍活着，应被拒绝。
+  const blocked = worker.acquireWorkerLock(lockFile, { pid: process.pid + 12345 });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.pid, process.pid);
+
+  worker.touchWorkerLock(lockFile, { pid: process.pid, startedAt: '2026-12-01T00:00:00.000Z' });
+  assert.equal(mod.readWorkerLock(root)?.alive, true);
+  worker.releaseWorkerLock(lockFile, { pid: process.pid });
+  assert.equal(fs.existsSync(lockFile), false);
+
+  // 写入一个必然不存在的 PID 残留锁，应允许接管。
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 9999999, startedAt: '2026-01-01T00:00:00.000Z' }), 'utf8');
+  const taken = worker.acquireWorkerLock(lockFile, { pid: process.pid });
+  assert.equal(taken.ok, true);
+  assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).pid, process.pid);
+  worker.releaseWorkerLock(lockFile, { pid: process.pid });
+});
+
+test('healthBaseline 拦截失败重启、未切换旧进程与不健康的 DSH preset 状态', async () => {
+  const root = tmpRoot();
+  // 1. 重启脚本非 0 退出直接判失败。
+  const failedRestart = await worker.healthBaseline({
+    root, waitReadyMs: 5000, restartPerformed: true, restartExitCode: 1,
+    sleepImpl: async () => {},
+  });
+  assert.equal(failedRestart.ok, false);
+  assert.match(failedRestart.bridge.error, /exit 1/);
+
+  // 2. 重启后仍命中相同 PID 且超时：判失败（防止命中将死旧实例假阳性）。
+  let calls = 0;
+  const stuckOld = await worker.healthBaseline({
+    root,
+    waitReadyMs: 5000,
+    restartPerformed: true,
+    restartExitCode: 0,
+    previousBridge: { pid: 1001, startedAt: '2026-12-01T00:00:00.000Z' },
+    fetchImpl: async () => {
+      calls += 1;
+      return { status: 200, json: async () => ({ runtime: 'autonomous', pid: 1001, startedAt: '2026-12-01T00:00:00.000Z', dshReady: true }) };
+    },
+    sleepImpl: async () => {
+      if (calls >= 2) throw new Error('stop');
+    },
+  }).catch(() => null);
+  assert.equal(stuckOld, null, '命中旧实例时应持续等待而非直接放行');
+
+  // 3. 新实例接管但 DSH presetAvailable=false：应判失败。
+  const badPreset = await worker.healthBaseline({
+    root,
+    waitReadyMs: 5000,
+    restartPerformed: true,
+    restartExitCode: 0,
+    previousBridge: { pid: 1001, startedAt: 't1' },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/status')) {
+        return { status: 200, json: async () => ({ runtime: 'autonomous', pid: 2002, startedAt: 't2', dshReady: true }) };
+      }
+      return { status: 200, json: async () => ({ dshReady: true, presetAvailable: false, found: false }) };
+    },
+    sleepImpl: async () => { throw new Error('break-loop'); },
+  }).catch(() => 'looped');
+  assert.equal(badPreset, 'looped', 'presetAvailable=false 不得算作 DSH 健康');
+
+  // 4. 新实例接管且 DSH 健康：通过。
+  const healthy = await worker.healthBaseline({
+    root,
+    waitReadyMs: 5000,
+    restartPerformed: true,
+    restartExitCode: 0,
+    previousBridge: { pid: 1001, startedAt: 't1' },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/status')) {
+        return { status: 200, json: async () => ({ runtime: 'autonomous', pid: 2002, startedAt: 't2', dshReady: true }) };
+      }
+      return { status: 200, json: async () => ({ dshReady: true, presetAvailable: true, found: true, running: false }) };
+    },
+    sleepImpl: async () => {},
+  });
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.bridge.pid, 2002);
+  assert.equal(healthy.dsh.presetAvailable, true);
+});
+
+test('executeTask 编排：校验失败阻断重启与终态、复核轮越界改文件强制判败并可安全回滚', async () => {
+  const root = tmpRoot();
+  const baseConfig = worker.resolveConfig(root);
+  const task = mod.createTask(root, { title: '校验阻断测试', planMarkdown: PLAN, restart: true }).task;
+
+  // 场景 A：离线校验失败 → 不调用 restartBridge，且即使模型判 passed=true 也被强覆为 failed。
+  let restartCalled = 0;
+  const checkFailed = await worker.executeTask(task, baseConfig, {
+    root,
+    git: () => ({ ok: true, stdout: '', stderr: '' }),
+    snapshotDirty: () => new Map(),
+    changedSince: (() => {
+      let n = 0;
+      return () => (n++ === 0 ? ['src/bridge.js'] : []);
+    })(),
+    gitTrackedSet: () => new Set(['src/bridge.js']),
+    backupPreDirtyFiles: () => new Map(),
+    runOpencode: async ({ sessionId }) => (
+      sessionId
+        ? { exitCode: 0, timedOut: false, durationMs: 10, stdout: '', stderr: '', sessionId, text: '{"passed":true,"summary":"我觉得行"}', errors: [], cost: 0.001, tokens: { input: 10, output: 5 } }
+        : { exitCode: 0, timedOut: false, durationMs: 20, stdout: '', stderr: '', sessionId: 'ses_1', text: 'done', errors: [], cost: 0.002, tokens: { input: 50, output: 20 } }
+    ),
+    runOfflineChecks: () => ({ ok: false, text: '✗ node --check src/bridge.js' }),
+    restartBridge: () => { restartCalled += 1; return { performed: true, exitCode: 0 }; },
+    healthBaseline: async () => ({ ok: true, bridge: { ok: true }, dsh: { ready: true } }),
+    log: () => {},
+  });
+  assert.equal(restartCalled, 0, '离线校验失败时绝不能执行重启');
+  assert.equal(checkFailed.status, 'failed');
+  assert.equal(checkFailed.verdict.passed, false);
+  assert.ok(checkFailed.verdict.raw.includes('我觉得行'), '解析成功后也要保留 raw 便于审计');
+  assert.equal(checkFailed.opencode.cost, 0.003, '复核轮花费应累计进总花费');
+
+  // 场景 B：阶段 5 复核轮意外改了仓库文件 → 强判失败并连带回滚。
+  let revertedFiles = [];
+  const verdictEdited = await worker.executeTask(task, { ...baseConfig, rollback: { auto: true } }, {
+    root,
+    git: () => ({ ok: true, stdout: '', stderr: '' }),
+    snapshotDirty: () => new Map(),
+    changedSince: (() => {
+      let n = 0;
+      return () => (n++ === 0 ? ['src/a.js'] : ['src/sneaky.js']);
+    })(),
+    gitTrackedSet: () => new Set(['src/a.js', 'src/sneaky.js']),
+    backupPreDirtyFiles: () => new Map(),
+    revertChangedFiles: (files) => { revertedFiles = files; return { reverted: files, skippedPreDirty: [] }; },
+    runOpencode: async ({ sessionId }) => (
+      sessionId
+        ? { exitCode: 0, timedOut: false, durationMs: 10, stdout: '', stderr: '', sessionId, text: '{"passed":true,"summary":"改完通过"}', errors: [], cost: 0, tokens: { input: 5, output: 5 } }
+        : { exitCode: 0, timedOut: false, durationMs: 10, stdout: '', stderr: '', sessionId: 'ses_2', text: 'ok', errors: [], cost: 0, tokens: { input: 10, output: 10 } }
+    ),
+    runOfflineChecks: () => ({ ok: true, text: '✓ ok' }),
+    probeCurrentBridge: async () => ({ pid: 1, startedAt: 't1' }),
+    restartBridge: () => ({ performed: true, exitCode: 0 }),
+    healthBaseline: async () => ({ ok: true, bridge: { ok: true }, dsh: { ready: true } }),
+    log: () => {},
+  });
+  assert.equal(verdictEdited.status, 'failed');
+  assert.equal(verdictEdited.verdict.passed, false);
+  assert.deepEqual(verdictEdited.changes.unexpectedVerdictEdits, ['src/sneaky.js']);
+  assert.deepEqual(revertedFiles, ['src/a.js', 'src/sneaky.js'], '复核轮偷改的文件也必须一并回滚');
+});
+
+test('mcp-dev 工具处理：devAgent.enabled=false 拒收计划，queue_status 返回真实存活态', async () => {
+  const root = tmpRoot();
+  fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ devAgent: { enabled: false } }), 'utf8');
+  const handlers = mcpDev.createDevToolHandlers(root);
+  const blocked = await handlers.submit_plan({ title: '被禁', planMarkdown: PLAN });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /devAgent\.enabled=false/);
+
+  fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ devAgent: { enabled: true } }), 'utf8');
+  const submitted = await handlers.submit_plan({ title: '正常任务', planMarkdown: PLAN });
+  assert.equal(submitted.isError, undefined);
+  const parsed = JSON.parse(submitted.content[0].text);
+
+  const preview = await handlers.preview_prompt({ id: parsed.id });
+  assert.ok(preview.content[0].text.includes(root), 'preview_prompt 应渲染实际仓库根而非写死路径');
+
+  // 写一个死亡 PID 锁，确认 queue_status 报告 alive=false。
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  fs.writeFileSync(mod.devPaths(root).workerLock, JSON.stringify({ pid: 9999999, startedAt: '2026-01-01T00:00:00.000Z' }), 'utf8');
+  const statusRes = JSON.parse((await handlers.queue_status()).content[0].text);
+  assert.equal(statusRes.enabled, true);
+  assert.equal(statusRes.worker.alive, false);
+  assert.equal(statusRes.counts.pending, 1);
+});
+
+test('/api/dev/* 路由回归：agent 隔离 403、默认空模型不回弹、校验 400 与审计落盘', async () => {
+  const h = await bridgeHarness();
+  const server = h.startConsoleServer();
+  if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const adminHeaders = { 'x-console-token': 'fixture-console-token', 'content-type': 'application/json' };
+  try {
+    h.setReady(true);
+    await h.ensureDesktopAgentSession();
+    const agentToken = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'desktop-agent.json'), 'utf8')).agentToken;
+
+    // 1. x-agent-token 调用 /api/dev/* 一律 403。
+    const asAgent = await fetch(`${base}/api/dev/status`, {
+      headers: { 'x-console-token': 'fixture-console-token', 'x-agent-token': agentToken },
+    });
+    assert.equal(asAgent.status, 403);
+
+    // 2. /api/status 管理视图含 pid/startedAt，智能体视图不含。
+    const adminStatus = await (await fetch(`${base}/api/status`, { headers: { 'x-console-token': 'fixture-console-token' } })).json();
+    assert.equal(typeof adminStatus.pid, 'number');
+    assert.equal(typeof adminStatus.startedAt, 'string');
+    const agentStatus = await (await fetch(`${base}/api/status`, { headers: { 'x-console-token': 'fixture-console-token', 'x-agent-call': '1' } })).json();
+    assert.equal('pid' in agentStatus, false);
+
+    // 3. 保存空模型（opencode 默认模型）后，status 与 config.json 都保持 ""，不回弹为 DEFAULT_DEV_MODEL。
+    const saveEmpty = await fetch(`${base}/api/dev/settings`, {
+      method: 'POST', headers: adminHeaders, body: JSON.stringify({ model: '', variant: 'high' }),
+    });
+    assert.equal(saveEmpty.status, 200);
+    const saveEmptyBody = await saveEmpty.json();
+    assert.equal(saveEmptyBody.model, '');
+    assert.equal(saveEmptyBody.variant, '', '模型留空时应清空思考档');
+    assert.equal(saveEmptyBody.effective, '');
+    const devStatus = await (await fetch(`${base}/api/dev/status`, { headers: { 'x-console-token': 'fixture-console-token' } })).json();
+    assert.equal(devStatus.model, '', '显式保存的空模型不得被回弹为默认模型');
+    assert.equal(devStatus.variant, '');
+
+    // 4. 非法 JSON、非法 model、重复 id 均回 400（不回 500）。
+    const badJson = await fetch(`${base}/api/dev/task`, { method: 'POST', headers: adminHeaders, body: '{broken' });
+    assert.equal(badJson.status, 400);
+    const badModel = await fetch(`${base}/api/dev/task`, {
+      method: 'POST', headers: adminHeaders, body: JSON.stringify({ title: '坏模型', planMarkdown: PLAN, model: 'no-slash' }),
+    });
+    assert.equal(badModel.status, 400);
+
+    // 5. 控制台提单与撤单都写进 dev-audit.jsonl，且重复 id 拒绝覆写。
+    const createdRes = await fetch(`${base}/api/dev/task`, {
+      method: 'POST', headers: adminHeaders, body: JSON.stringify({ id: 'dev-20261201-130000-cc33', title: '控制台提单', planMarkdown: PLAN }),
+    });
+    assert.equal(createdRes.status, 200);
+    const dupIdRes = await fetch(`${base}/api/dev/task`, {
+      method: 'POST', headers: adminHeaders, body: JSON.stringify({ id: 'dev-20261201-130000-cc33', title: '试图覆盖', planMarkdown: `${PLAN}\n2` }),
+    });
+    assert.equal(dupIdRes.status, 400);
+    const cancelRes = await fetch(`${base}/api/dev/task/cancel`, {
+      method: 'POST', headers: adminHeaders, body: JSON.stringify({ id: 'dev-20261201-130000-cc33', reason: '测试取消' }),
+    });
+    assert.equal(cancelRes.status, 200);
+    const auditText = fs.readFileSync(path.join(h.temp, 'state', 'dev-audit.jsonl'), 'utf8');
+    assert.match(auditText, /"actor":"console","action":"enqueue"/);
+    assert.match(auditText, /"actor":"console","action":"cancel"/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+  }
 });

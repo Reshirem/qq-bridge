@@ -15,7 +15,7 @@
 | `docs/` | 使用指南、运行架构和目录说明；见 `docs/README.md` |
 | `node_modules/` | 本地依赖，忽略并由 npm 管理 |
 
-根目录的 `config.example.json` 是脱敏配置模板。真实 `config.json`、运行时 `state/` 等数据不属于版本控制内容；不要把它们当作可随意清理的源码目录。
+根目录的 `config.example.json` 是脱敏配置模板；`start.bat` / `restart.bat` 管理桥接主进程，`dev-worker.bat` / `stop-dev-worker.bat` 管理独立编程交接子服务。真实 `config.json`、运行时 `state/` 等数据不属于版本控制内容；不要把它们当作可随意清理的源码目录。
 
 ## `src/` 主要边界
 

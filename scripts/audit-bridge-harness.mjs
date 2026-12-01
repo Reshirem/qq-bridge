@@ -16,6 +16,8 @@ import * as markdown from '../src/md-to-plain.js';
 import * as qqCard from '../src/qq-card.js';
 import * as sensitive from '../src/sensitive.js';
 import * as autonomyPolicy from '../src/autonomy-policy.js';
+import * as devTasks from '../src/dev-tasks.js';
+import * as devModels from '../src/dev-models.js';
 import * as qqMessageReference from '../src/qq-message-reference.js';
 import * as safeFetch from '../src/safe-fetch.js';
 import * as mediaNormalize from '../src/media-normalize.js';
@@ -302,7 +304,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
       restart: async () => { throw new Error('MCP manager is not configured in this fixture'); },
       close() {},
     }),
-    openNativeReminders, NativeQQ: FakeBot, qqChannelConfig, ...markdown, ...qqCard, ...sensitive, ...autonomyPolicy, ...qqMessageReference, ...safeFetch, ...forward, ...sticker,
+    openNativeReminders, NativeQQ: FakeBot, qqChannelConfig, ...markdown, ...qqCard, ...sensitive, ...autonomyPolicy, ...devTasks, ...devModels, ...qqMessageReference, ...safeFetch, ...forward, ...sticker,
     ...backgroundSessions, ...learningRunner, MARKET_PAGE_SIZE, ...chatLearning, ...learningAssets, ...learningApi, ...learningSessions, ...memoryOrganizer, ...memoryCurator, ...decisionServiceModule,
     memoryOrganizerDesktopProvider: () => null, memoryOrganizerCliLaunch: () => ({command:'fixture-dsh',args:[],env:{},shell:false}), ...sleepSchedule, ...dshDiagnostics,
     createModelCatalog, ...modelPrices, ...tokenLedger, ...memorixGateway, createStickerMemory, createMarketPacks, localMarketPackIds, analyzeMarketPack, ...presetPrompt, ...desktopAgentPromptTemplates,

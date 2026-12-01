@@ -14,7 +14,7 @@ if errorlevel 1 (
     echo.
     echo 重启已中止：避免出现双实例互相抢消息、互相覆盖 state。
     echo 请手动结束上面列出的 PID 后重试。
-    pause
+    if not defined QQ_BRIDGE_NONINTERACTIVE pause
     exit /b 1
 )
 del state\bridge.lock 2>nul

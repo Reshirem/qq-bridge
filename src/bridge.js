@@ -44,8 +44,9 @@ const QQ_UNREAD_LIMIT = 500;
 const QQ_HISTORY_TEXT_MAX_CHARS = 1000;
 const QQ_HISTORY_TAIL_MAX_CHARS = 200;
 const QQ_MESSAGE_DETAIL_MAX_CHARS = 4000;
+const BRIDGE_STARTED_AT = new Date().toISOString();
 import { classifyIncomingWake, isDirectWakeReason, isPokeToSelf, reminderEnabled } from './autonomy-policy.js';
-import { cancelTask, createTask, listTasks, normalizeModelId, normalizeVariant, readResult, readTask, renderTaskPrompt } from './dev-tasks.js';
+import { appendAudit, cancelTask, createTask, listTasks, normalizeModelId, normalizeVariant, queueSummary, readResult, readTask, readWorkerLock, renderTaskPrompt } from './dev-tasks.js';
 import { DEFAULT_DEV_MODEL, listOpencodeModels, parseModelSpec, resolveOpencodeCli } from './dev-models.js';
 import { findQQMessageReference, parseQQMessageReference } from './qq-message-reference.js';
 import { compactModelMessage, describeAge, fitQQReadPayloadToByteBudget } from './qq-model-view.js';
@@ -3432,21 +3433,18 @@ async function main() {
       return;
     }
     const workerScript = path.join(ROOT, 'src', 'dev-worker.js');
-    const lockFile = path.join(ROOT, 'state', 'dev-worker.lock');
     const ensure = () => {
-      try {
-        const lock = readJsonSafe(lockFile, null);
-        const pid = Number(lock?.pid);
-        if (Number.isInteger(pid) && pid > 0) {
-          try { process.kill(pid, 0); return; } catch {}
-        }
-      } catch {}
+      if (cfg.devAgent?.enabled === false) return;
+      if (readWorkerLock(ROOT)?.alive) return;
       try {
         const child = spawn(process.execPath, [workerScript], {
           cwd: ROOT,
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
+        });
+        child.on('error', (error) => {
+          log(`dev 子服务子进程异常：${error?.message ?? error}`);
         });
         child.unref();
         log(`已启动独立 dev 子服务（pid ${child.pid}）`);
@@ -3854,21 +3852,18 @@ async function main() {
         // 带 x-agent-token 的智能体调用到不了这里（上面的 agentAllowed 白名单不含 /api/dev/），
         // 于是「AI 只能提 plan，真正改代码与重启只能由独立子服务执行」这条边界不会被控制台绕过。
         if (url.pathname.startsWith('/api/dev/')) {
-          const devCfg = cfg.devAgent && typeof cfg.devAgent === 'object' ? cfg.devAgent : {};
-          const workerLockFile = path.join(ROOT, 'state', 'dev-worker.lock');
-          const readWorker = () => {
-            const lock = readJsonSafe(workerLockFile, null);
-            const pid = Number(lock?.pid);
-            let alive = false;
-            if (Number.isInteger(pid) && pid > 0) {
-              try { process.kill(pid, 0); alive = true; } catch {}
-            }
-            return lock ? { pid: lock.pid ?? null, startedAt: lock.startedAt ?? null, heartbeatAt: lock.heartbeatAt ?? null, alive } : null;
-          };
+          const isPlainObj = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+          const devCfg = isPlainObj(cfg.devAgent) ? cfg.devAgent : {};
+          const workerCfg = isPlainObj(devCfg.worker) ? devCfg.worker : {};
+          // 区分「未配置 model 字段（兜底 DEFAULT_DEV_MODEL）」与「显式保存 ""（使用 opencode 默认模型）」。
+          const configuredModel = Object.hasOwn(workerCfg, 'model')
+            ? String(workerCfg.model ?? '')
+            : DEFAULT_DEV_MODEL;
+          const configuredVariant = configuredModel ? String(workerCfg.variant ?? '') : '';
           try {
             // 可选模型目录：只读本机 opencode CLI 的输出，不写任何东西。
             if (req.method === 'GET' && url.pathname === '/api/dev/models') {
-              const cli = resolveOpencodeCli(String(devCfg.worker?.opencodeCli ?? ''));
+              const cli = resolveOpencodeCli(String(workerCfg.opencodeCli ?? ''));
               // 默认走 60 秒缓存（每次开页面都起一个 opencode 子进程没必要）；?refresh=1 绕过缓存。
               const listing = await listOpencodeModels({
                 cli,
@@ -3877,8 +3872,8 @@ async function main() {
               sendJson({
                 ok: true,
                 cli: listing.cli,
-                selected: String(devCfg.worker?.model ?? '') || DEFAULT_DEV_MODEL,
-                selectedVariant: String(devCfg.worker?.variant ?? ''),
+                selected: configuredModel,
+                selectedVariant: configuredVariant,
                 defaultModel: DEFAULT_DEV_MODEL,
                 // 每项形如 { id, provider, model, variants:[{id,effort}] }；
                 // variants 由 dev-models 逐字段白名单提取，不含 provider 的 settings/apiKey。
@@ -3899,33 +3894,34 @@ async function main() {
                 // 手填框允许直接粘 `provider/model#high`：拆开存，前端两个下拉各管一段。
                 const spec = parseModelSpec(body?.model);
                 model = normalizeModelId(spec.model);
-                // 模型串里自带的 #档 优先（那是用户当场写的），否则用下拉框传的 variant。
-                variant = normalizeVariant(spec.variant || body?.variant);
+                // 模型留空时不能单独带思考档；模型串自带 #档 优先，否则用下拉框传的 variant。
+                variant = model ? normalizeVariant(spec.variant || body?.variant) : '';
               } catch (error) { sendJson({ ok: false, error: error?.message ?? '模型或思考档无效' }, 400); return; }
               const configFile = path.join(ROOT, 'config.json');
               // fail-fast：配置损坏时直接 500，绝不回写。
               const file = readConfigObject(configFile);
-              file.devAgent = { ...(file.devAgent ?? {}) };
-              file.devAgent.worker = { ...(file.devAgent.worker ?? {}), model, variant };
+              const prevDev = isPlainObj(file.devAgent) ? file.devAgent : {};
+              const prevWorker = isPlainObj(prevDev.worker) ? prevDev.worker : {};
+              file.devAgent = { ...prevDev, worker: { ...prevWorker, model, variant } };
               atomicWriteConfigJson(configFile, file);
-              cfg.devAgent = { ...(cfg.devAgent ?? {}), worker: { ...(cfg.devAgent?.worker ?? {}), model, variant } };
+              cfg.devAgent = { ...devCfg, worker: { ...workerCfg, model, variant } };
               log(`控制台：dev 子服务模型已设为 ${model || '（opencode 默认）'}${variant ? `#${variant}` : ''}（下一条任务生效）`);
-              sendJson({ ok: true, model: model || '', variant: variant || '', effective: model || DEFAULT_DEV_MODEL });
+              sendJson({ ok: true, model: model || '', variant: variant || '', effective: model || '' });
               return;
             }
             if (req.method === 'GET' && url.pathname === '/api/dev/status') {
-              const tasks = listTasks(ROOT, { limit: 200 });
-              const counts = { pending: 0, running: 0, done: 0, failed: 0, cancelled: 0 };
-              for (const task of tasks) counts[task.status] = (counts[task.status] ?? 0) + 1;
+              const summary = queueSummary(ROOT);
               sendJson({
                 ok: true,
                 enabled: devCfg.enabled !== false,
-                worker: readWorker(),
-                model: String(devCfg.worker?.model ?? '') || DEFAULT_DEV_MODEL,
-                variant: String(devCfg.worker?.variant ?? ''),
-                counts,
-                total: tasks.length,
-                latest: tasks[0] ? { id: tasks[0].id, title: tasks[0].title, status: tasks[0].status, createdAt: tasks[0].createdAt } : null,
+                worker: readWorkerLock(ROOT),
+                model: configuredModel,
+                variant: configuredVariant,
+                counts: summary.counts,
+                total: summary.total,
+                latest: summary.latest
+                  ? { id: summary.latest.id, title: summary.latest.title, status: summary.latest.status, createdAt: summary.latest.createdAt }
+                  : null,
               });
               return;
             }
@@ -3938,7 +3934,7 @@ async function main() {
               });
               sendJson({
                 ok: true,
-                worker: readWorker(),
+                worker: readWorkerLock(ROOT),
                 tasks: tasks.map((task) => {
                   const result = readResult(ROOT, task.id);
                   return {
@@ -3973,7 +3969,7 @@ async function main() {
               sendJson({
                 ok: true,
                 task,
-                prompt: renderTaskPrompt(task),
+                prompt: renderTaskPrompt(task, { root: ROOT }),
                 result: result ? {
                   ...result,
                   logs: includeLogs ? String(result.logs ?? '').slice(-8000) : undefined,
@@ -3986,6 +3982,7 @@ async function main() {
               const body = await readBody();
               if (devCfg.enabled === false) { sendJson({ ok: false, error: '编程交接已禁用（config.json devAgent.enabled=false）' }, 409); return; }
               const { task, created, duplicateOf } = createTask(ROOT, { ...body, createdBy: 'console' });
+              appendAudit(ROOT, { actor: 'console', action: created ? 'enqueue' : 'dedupe', id: task.id, title: task.title });
               sendJson({ ok: true, created, duplicateOf: duplicateOf ?? null, task });
               return;
             }
@@ -3993,15 +3990,20 @@ async function main() {
               const body = await readBody();
               const outcome = cancelTask(ROOT, String(body?.id ?? '').trim());
               if (!outcome.ok) { sendJson({ ok: false, error: outcome.error }, 409); return; }
+              appendAudit(ROOT, { actor: 'console', action: 'cancel', id: outcome.task.id, reason: String(body?.reason ?? '').trim().slice(0, 300) });
               sendJson({ ok: true, task: outcome.task });
               return;
             }
             sendJson({ ok: false, error: '未知的 dev 接口' }, 404);
           } catch (error) {
-            // 任务校验失败（缺 plan、超长、id 非法）属于请求问题，回 400 便于控制台直接看到原因。
+            // 优先保留 readBody() 等抛出的 statusCode（如 400 / 413），再按校验错误信息映射 400。
             const message = error?.message ?? String(error);
-            const invalid = /planMarkdown|prompt 超过|title 超过|任务 id|上限|未知的/.test(message);
-            sendJson({ ok: false, error: message }, invalid ? 400 : 500);
+            const explicitStatus = Number(error?.statusCode);
+            const invalid = /planMarkdown|prompt 超过|title 超过|任务 id|上限|未知的|model 超过|model 格式|variant 超过|variant 格式|思考档/.test(message);
+            const code = Number.isInteger(explicitStatus) && explicitStatus >= 400 && explicitStatus < 600
+              ? explicitStatus
+              : (invalid ? 400 : 500);
+            sendJson({ ok: false, error: message }, code);
           }
           return;
         }
@@ -4025,6 +4027,8 @@ async function main() {
           }
           sendJson({
             runtime: 'autonomous',
+            pid: process.pid,
+            startedAt: BRIDGE_STARTED_AT,
             role: rs.role ?? null,
             dshReady,
             ownerQQ: cfg.ownerQQ ?? null,

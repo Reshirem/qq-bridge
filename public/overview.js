@@ -2,12 +2,14 @@ const $ = id => document.getElementById(id);
 const endpoints = {
   bridge: '/api/status', agent: '/api/console/desktop-agent', qq: '/api/socialV2/states',
   memory: '/api/memory/organizer', learning: '/api/learning/status', reviews: '/api/learning/sticker-reviews',
+  dev: '/api/dev/status',
 };
 const links = {
   agent: '/#sessions', qq: '/#social-v2', memory: '/#memory-organizer',
   learning: '/#learning', reviews: '/?focus=reviews#stickers', bridge: '/#operations',
+  dev: '/#model',
 };
-const labels = { agent: '主会话', qq: 'QQ 消息', memory: '记忆整理', learning: '后台学习', reviews: '表情复检', bridge: '桥接状态' };
+const labels = { agent: '主会话', qq: 'QQ 消息', memory: '记忆整理', learning: '后台学习', reviews: '表情复检', bridge: '桥接状态', dev: '编程子服务' };
 let tasks = [];
 let filter = 'all';
 let refreshing = false;
@@ -107,6 +109,25 @@ function learningCard(learning) {
   return card('learning', status, detail, learning.failedMessages ? 'warn' : learning.config?.enabled ? 'ok' : 'normal');
 }
 
+function devCard(dev) {
+  if (!dev) return card('dev', '状态未知', '未能读取编程子服务状态');
+  const counts = dev.counts ?? {};
+  const pending = counts.pending || 0;
+  const running = counts.running || 0;
+  const done = counts.done || 0;
+  const failed = counts.failed || 0;
+  const queue = pending + ' 待处理 · ' + running + ' 执行中 · ' + done + ' 完成' + (failed ? ' · ' + failed + ' 失败' : '');
+  if (!dev.enabled) return card('dev', '已关闭', 'devAgent.enabled=false · ' + queue);
+  const worker = dev.worker;
+  if (!worker?.alive) {
+    issue('编程子服务未运行', '桥接开启自动拉起时会在 60 秒内恢复，也可检查 state/dev-logs/worker.log', links.dev);
+    return card('dev', '未运行', queue, 'warn');
+  }
+  const status = running > 0 ? '执行中' : pending > 0 ? '排队中' : '在线';
+  const meta = 'PID ' + worker.pid + (worker.heartbeatAt ? ' · 心跳 ' + time(worker.heartbeatAt) : '');
+  return card('dev', status, meta + ' · ' + queue, 'ok');
+}
+
 function renderTasks() {
   const visible = tasks.filter(t => filter === 'all' || t.type === filter);
   $('task-count').textContent = String(tasks.length);
@@ -156,7 +177,7 @@ export async function refreshOverview({ force = false, onStatus, onError }) {
     else onError(new Error('状态接口不可用'));
     tasks = [];
     for (const error of errors) issue(labels[error.key] + '读取失败', error.message, links[error.key]);
-    $('modules').replaceChildren(agentCard(data.agent), qqCard(data.bridge, data.qq), memoryCard(data.memory?.organizer), learningCard(data.learning));
+    $('modules').replaceChildren(agentCard(data.agent), qqCard(data.bridge, data.qq), memoryCard(data.memory?.organizer), learningCard(data.learning), devCard(data.dev));
     $('modules').setAttribute('aria-busy', 'false');
     const pending = data.reviews?.reviews?.length;
     if (pending) tasks.push({ type: 'review', title: '表情描述修正待确认', detail: '角色提出了 ' + pending + ' 条修正建议，等待你处理。', href: links.reviews });

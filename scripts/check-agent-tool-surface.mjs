@@ -3,7 +3,8 @@
 // 不必去问会话里的角色，也不用发消息触发模型。
 //
 // 用法：
-//   node scripts/check-agent-tool-surface.mjs                     # 默认看 desktop-agent
+//   node scripts/check-agent-tool-surface.mjs                     # 默认看最新 1 个发过请求的 desktop-agent 会话
+//   node scripts/check-agent-tool-surface.mjs --limit 5           # 检查最近 5 个发过请求的会话
 //   node scripts/check-agent-tool-surface.mjs --session 0355406e  # 指定会话 id 前缀
 //   node scripts/check-agent-tool-surface.mjs --require read,glob,grep --require-missing write
 //
@@ -24,6 +25,8 @@ const dshHome = process.env.DSH_HOME && process.env.DSH_HOME.trim() ? process.en
 const sessionsRoot = path.join(dshHome, 'sessions');
 const workspaceHint = String(option('preset', 'desktop-agent')).toLowerCase();
 const sessionHint = String(option('session', '')).toLowerCase();
+const limitRaw = Number(option('limit', '1'));
+const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 50) : 1;
 const must = String(option('require', 'read,glob,grep')).split(',').map((item) => item.trim()).filter(Boolean);
 const mustNot = String(option('require-missing', '')).split(',').map((item) => item.trim()).filter(Boolean);
 
@@ -82,18 +85,26 @@ if (!sessions.length) {
   process.exit(2);
 }
 
-for (const session of sessions.slice(0, 5)) {
+let checked = 0;
+for (const session of sessions) {
+  if (checked >= limit) break;
   let names;
   try {
     names = toolNames(session.file);
   } catch (error) {
     console.log(`${session.session}  ${new Date(session.mtime).toLocaleString('sv-SE')}  读取失败：${error.message}`);
+    process.exitCode = 1;
+    checked += 1;
     continue;
   }
   if (!names) {
-    console.log(`${session.session}  ${new Date(session.mtime).toLocaleString('sv-SE')}  还没有发过请求（无工具清单）`);
+    if (sessionHint) {
+      console.log(`${session.session}  ${new Date(session.mtime).toLocaleString('sv-SE')}  还没有发过请求（无工具清单）`);
+      checked += 1;
+    }
     continue;
   }
+  checked += 1;
   const missing = must.filter((name) => !names.includes(name));
   const unexpected = mustNot.filter((name) => names.includes(name));
   const head = `${session.session}  ${new Date(session.mtime).toLocaleString('sv-SE')}  工具 ${names.length} 个`;
@@ -102,4 +113,8 @@ for (const session of sessions.slice(0, 5)) {
   if (unexpected.length) console.log(`  ✖ 不该出现：${unexpected.join(', ')}`);
   if (!missing.length && !unexpected.length) console.log('  ✓ 必需工具齐全');
   if (missing.length || unexpected.length) process.exitCode = 1;
+}
+if (checked === 0) {
+  console.error('找到会话目录，但尚未产生带 request/header 的模型请求。');
+  process.exit(2);
 }
