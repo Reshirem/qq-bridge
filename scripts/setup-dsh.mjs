@@ -339,7 +339,7 @@ async function installBundleSourceDependencies() {
 
   // Compaction imports must resolve from the actual running DSH host. A setup
   // process cannot safely import them against its own/private old dependencies.
-  for (const file of ['compaction-persona.mjs', 'dsh-host-modules.mjs', 'managed-mcp.mjs']) {
+  for (const file of ['compaction-drift.mjs', 'compaction-persona.mjs', 'dsh-host-modules.mjs', 'managed-mcp.mjs']) {
     const checked = spawnSync(process.execPath, ['--check', path.join(BUNDLE_DIR, file)], {
       encoding: 'utf8', timeout: 10000, windowsHide: true,
     });

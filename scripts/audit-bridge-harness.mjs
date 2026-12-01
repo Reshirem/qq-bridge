@@ -261,6 +261,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
         groupAttentionScheduled: !!groupAttentionTimer,
         p1Overflowed: desktopAttentionP1Overflowed,
         hotGroupPendingKeys: [...hotGroupPending.keys()],
+        hotGroupPendingEntries: [...hotGroupPending.entries()].map(([k, v]) => ({ key: k, ...v })),
         hotGroups: [...socialV2.conversations.entries()].filter(([k, st]) => k.startsWith('group:') && Number(st?.hotUntil) > Date.now()).map(([k]) => k),
         queue: [...desktopAttentionQueue.values()].map((item) => ({ ...item })),
         unresolved: [...desktopAttentionUnresolved.values()].map((item) => ({ ...item })),

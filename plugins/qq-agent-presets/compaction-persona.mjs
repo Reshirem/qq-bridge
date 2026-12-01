@@ -1,4 +1,5 @@
 import { loadDshCompactionModules } from './dsh-host-modules.mjs';
+import { applyCompactionDriftCalibration } from './compaction-drift.mjs';
 
 const { BasicCompactionEngine, BlockAssembler, LlmError } = await loadDshCompactionModules();
 
@@ -13,7 +14,7 @@ const DIGITAL_ROLE_COMPACTION_INSTRUCTION = [
   '按以下简洁分节输出（某节无有效内容直接略过）：',
   '## 近期聊天脉络',
   '- 按具体群聊或私聊来源分开记录，不同来源不混为共同经历；只保留各活跃来源最近仍在延续或刚聊完的关键话题脉络与结论。',
-  '- 已结束的旧闲聊、略过的冷群刷屏、斗图表情包和例行查未读轮次直接忽略，不单独占行记录。',
+  '- 不要把角色在群里「持续围观、高频搭话或逐条点评总结」概括成当前状态或自主事项；已结束的旧闲聊、略过的冷群刷屏、斗图表情包和例行查未读轮次直接忽略，不单独占行记录。',
   '## 近期电脑活动、思考结论与自主事项',
   '- 记录数字角色近期在电脑/网络上实际进行或仍在推进的活动：正在钻研的课题与近期发现、浏览冲浪进展（含仍打开的 browserTab ID）、桌面软件/游戏等操作状态，以及仍有用的关键定位或报错。',
   '- 对近期思考过程只提炼有复用价值的有效信息：已经想明白的判断/方案、已验证排除的死胡同或无效尝试、下一步切入点；不抄录冗长思考过程，且随话题结束与其他旧内容一并逐步清洗。',
@@ -28,6 +29,7 @@ const DIGITAL_ROLE_COMPACTION_INSTRUCTION = [
   '',
   '写作要求：',
   '- 全部使用中性、客观的第三人称简短要点概括，不原样摘录角色自己的口语回复、语气词或口头禅。',
+  '- 若上方旧摘要中含有「## 表达与节奏校准」段落，本轮直接删除、绝不向下搬运。',
   '- 只输出摘要正文，不要输出 <compacted-summary> 或 </compacted-summary> 标签（宿主会自动包裹）。',
   '- 不调用任何工具，也不要把生成摘要当作已写入长期记忆。',
 ].join('\n');
@@ -130,9 +132,16 @@ export default class DigitalRoleCompactionEngine extends BasicCompactionEngine {
     if (rawOutput.some((block) => block.type === 'image')) {
       throw new LlmError('上下文摘要不能包含图像输出', 'UNSUPPORTED_CONTENT');
     }
-    const summary = stripOuterSummaryTags(rawOutput.filter((block) => block.type === 'text'));
-    if (!summary.some((block) => block.text.trim())) {
+    const stripped = stripOuterSummaryTags(rawOutput.filter((block) => block.type === 'text'));
+    if (!stripped.some((block) => block.text.trim())) {
       throw new Error('摘要模型没有输出可用的文本');
+    }
+    const { summary, report } = applyCompactionDriftCalibration(stripped, input.messages);
+    if (report.triggered) {
+      this.ctx?.logger?.info?.(
+        `[compaction-drift] session=${agent.session.id} catchphrase=${report.catchphraseDrift} overReply=${report.overReplyDrift} `
+        + `bubbles=${report.bubbleCount} hot=${report.hotGroupReplies}/${report.hotGroupWakes} topTic=${Math.round(report.topTicRate * 100)}%`,
+      );
     }
 
     return {

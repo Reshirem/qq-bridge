@@ -9989,7 +9989,23 @@ async function main() {
     const { hotWindowMs } = groupAttentionConfig();
     if (canonical.startsWith('group:')) {
       const st = getSocialV2State(canonical);
-      st.hotUntil = now + hotWindowMs;
+      if (!isGroupHot(canonical, now)) {
+        st.passiveFollowupStreak = 0;
+      }
+      if (st.activeTurnWakeKind === 'passiveFollowup') {
+        if (!st.passiveTurnCounted) {
+          st.passiveFollowupStreak = Math.min(10, (Number(st.passiveFollowupStreak) || 0) + 1);
+          st.passiveTurnCounted = true;
+        }
+      } else {
+        st.passiveFollowupStreak = 0;
+      }
+      // After 3+ consecutive unaddressed passive follow-up replies, taper self-renewed hot window
+      // so a busy multi-bot group cools down naturally instead of staying locked in an echo loop.
+      const effectiveHotWindowMs = st.passiveFollowupStreak >= 3
+        ? Math.max(60_000, Math.round(hotWindowMs / 2))
+        : hotWindowMs;
+      st.hotUntil = now + effectiveHotWindowMs;
       st.hotArmedAfter = now;
       st.coldPendingSince = 0;
       st.coldLastMessage = null;
@@ -10065,6 +10081,13 @@ async function main() {
     if (isGroupHot(key, now)) {
       if (cfg.socialV2.reminders.groupFollowup === false) return;
       if (st.hotArmedAfter > 0 && now < st.hotArmedAfter) return;
+      const streak = Number(st.passiveFollowupStreak) || 0;
+      const effHotDebounceMs = streak >= 3
+        ? Math.max(hotDebounceMs, 30_000)
+        : (streak === 2 ? Math.max(hotDebounceMs, 15_000) : hotDebounceMs);
+      const effHotMaxDebounceMs = streak >= 3
+        ? Math.max(hotMaxDebounceMs, 45_000)
+        : (streak === 2 ? Math.max(hotMaxDebounceMs, 25_000) : hotMaxDebounceMs);
       const existing = hotGroupPending.get(key);
       if (existing) {
         existing.count += 1;
@@ -10072,11 +10095,11 @@ async function main() {
         existing.sender = sender;
         existing.senderId = senderId;
         existing.messageId = messageId;
-        existing.dueAt = Math.min(existing.firstAt + hotMaxDebounceMs, now + hotExtendMs);
+        existing.dueAt = Math.min(existing.firstAt + effHotMaxDebounceMs, now + hotExtendMs);
       } else {
         hotGroupPending.set(key, {
           key, kind: 'group', id,
-          firstAt: now, lastAt: now, dueAt: now + hotDebounceMs,
+          firstAt: now, lastAt: now, dueAt: now + effHotDebounceMs,
           count: 1, sender, senderId, messageId,
         });
       }
@@ -11362,6 +11385,13 @@ async function main() {
     const now = Date.now();
     if (isDirectWakeReason(reason)) {
       trackUnresolvedDesktopAttention({ key, kind, id, reason, sender, senderId, messageId, seq, now });
+      const canonical = canonicalV2Key(key);
+      if (canonical && canonical.startsWith('group:')) {
+        const st = getSocialV2State(canonical);
+        st.passiveFollowupStreak = 0;
+        st.activeTurnWakeKind = 'direct';
+        st.passiveTurnCounted = false;
+      }
     }
     const queueKey = reason === 'friendRequest' ? `friendRequest:${id}` : (reason === 'groupInvite' ? `groupInvite:${id}` : key);
     const existing = desktopAttentionQueue.get(queueKey);
@@ -11430,10 +11460,27 @@ async function main() {
 
   function recordDesktopAttentionBatchAccepted(batch) {
     if (batch.length > 0) desktopAgentLastAttentionDeliveredAt = Date.now();
+    const deliveredGroupKeys = new Set();
     for (const [key, item] of batch) {
       if (!reminderEnabled(item.reason, cfg.socialV2.reminders)) continue;
+      const convKeyTarget = canonicalV2Key(item.key ?? key);
+      if (convKeyTarget && convKeyTarget.startsWith('group:')) {
+        deliveredGroupKeys.add(convKeyTarget);
+        const st = getSocialV2State(convKeyTarget);
+        if (isDirectWakeReason(item.reason)) {
+          st.passiveFollowupStreak = 0;
+          st.activeTurnWakeKind = 'direct';
+          st.passiveTurnCounted = false;
+        } else if (item.reason === 'groupFollowup') {
+          st.activeTurnWakeKind = 'passiveFollowup';
+          st.passiveTurnCounted = false;
+        } else if (item.reason === 'groupActivity') {
+          st.passiveFollowupStreak = 0;
+          st.activeTurnWakeKind = 'cold';
+          st.passiveTurnCounted = false;
+        }
+      }
       if (Number.isSafeInteger(item.seq)) {
-        const convKeyTarget = canonicalV2Key(item.key ?? key);
         if (convKeyTarget) {
           unreadStore?.delivered(convKeyTarget, item.seq, item.reminder === true);
           const st = socialV2.conversations.get(convKeyTarget);
@@ -11456,6 +11503,12 @@ async function main() {
         }
       } else if (item.seq <= unresolved.seq) {
         unresolved.promptedSeq = Math.max(unresolved.promptedSeq, item.seq);
+      }
+    }
+    for (const [convKey, st] of socialV2.conversations) {
+      if (convKey.startsWith('group:') && !deliveredGroupKeys.has(convKey) && st.activeTurnWakeKind === 'passiveFollowup') {
+        st.activeTurnWakeKind = '';
+        st.passiveTurnCounted = false;
       }
     }
     armDesktopAttentionReminderCheck();
