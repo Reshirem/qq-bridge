@@ -79,6 +79,7 @@ import { handleLearningRequest } from './learning-api.js';
 import { listAMemorixParagraphs } from './a-memorix-readonly.js';
 import {
   createMemoryOrganizerState, MEMORY_ORGANIZER_SYSTEM_PROMPT,
+  ORGANIZER_MEMORY_TOOLS,
   organizerEvidenceVersion,
   organizerToolLeafName,
   organizerTranscriptRecords,
@@ -2702,8 +2703,7 @@ async function main() {
     }
   }
 
-  function memoryOrganizerPatchText(modelSelection) {
-    const memoryServer = path.join(ROOT, 'src', 'mcp-memory-safe.js');
+  function buildMemoryOrganizerSystemPrompt() {
     const roleName = readRoleState()?.role;
     const roleContent = typeof roleName === 'string' && listRoles().includes(roleName)
       ? readRoleContent(roleName)
@@ -2715,6 +2715,11 @@ async function main() {
         return placeholder;
       })}\n【当前人格卡结束】`
       : '当前没有启用人格卡；不要自行假定固定的关系称谓。';
+    return `${MEMORY_ORGANIZER_SYSTEM_PROMPT}\n\n${roleCard}`;
+  }
+
+  function memoryOrganizerPatchText(modelSelection) {
+    const memoryServer = path.join(ROOT, 'src', 'mcp-memory-safe.js');
     const operations = [
       {
         id: 'agent-default-model',
@@ -2724,7 +2729,7 @@ async function main() {
           ...(modelSelection.reasoningEffort ? { reasoningEffort: modelSelection.reasoningEffort } : {})
         }
       },
-      { id: 'system-prompt', config: { personaPrefix: `${MEMORY_ORGANIZER_SYSTEM_PROMPT}\n\n${roleCard}` } },
+      { id: 'system-prompt', config: { personaPrefix: buildMemoryOrganizerSystemPrompt() } },
       { id: 'session-title-llm', disabled: true },
       { insert: [{ id: 'qq-memory-organizer-tool-guard', name: path.join(ROOT, 'src', 'memory-organizer-tool-guard.mjs').replaceAll('\\', '/') }] },
       {
@@ -3409,11 +3414,292 @@ async function main() {
     return /output cap in a \d+-token window|context_length_exceeded|maximum context length|context window|context limit|prompt (?:is )?too long|too many tokens|token(?:\s+count|\s+window|\s+limit)|exceeds (?:the )?(?:maximum|max) (?:number of )?tokens/i.test(message);
   }
 
+  const ORGANIZER_DIRECT_ALLOWED_TOOLS = new Set([
+    'memory_search', 'memory_read', 'memory_save', 'memory_replace', 'memory_forget',
+  ]);
+  const ORGANIZER_CONFIDENCE_VALUES = new Set(['firsthand', 'reported', 'inferred', 'uncertain']);
+  const ORGANIZER_SEARCH_MODES = new Set(['SEARCH_MODE_SEARCH', 'SEARCH_MODE_TIME', 'SEARCH_MODE_HYBRID']);
+
+  function clampOrganizerStringArray(value, maxItems, maxLen) {
+    if (!Array.isArray(value)) return undefined;
+    return value
+      .map((item) => String(item ?? '').trim())
+      .filter(Boolean)
+      .slice(0, maxItems)
+      .map((item) => item.slice(0, maxLen));
+  }
+
+  function parseOrganizerReplaceMemoryIds(rawIds, fallbackSingle) {
+    let list = rawIds;
+    if (typeof list === 'string') {
+      const trimmed = list.trim();
+      if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) list = parsed;
+        } catch {}
+      }
+      if (typeof list === 'string') list = trimmed ? [trimmed] : [];
+    } else if (list === undefined && typeof fallbackSingle === 'string' && fallbackSingle.trim()) {
+      list = [fallbackSingle.trim()];
+    }
+    if (!Array.isArray(list)) return null;
+    const ids = [...new Set(list.map((item) => String(item ?? '').trim()).filter(Boolean))];
+    if (!ids.length || ids.length > 10 || ids.some((id) => id.length > 300)) return null;
+    return ids;
+  }
+
+  async function runDirectMemoryOrganizerChunk(job, task, chunkNumber, onMemoryWrite) {
+    const itemPrefix = `qq-bridge:organizer:${job.jobId}:chunk-${chunkNumber}:item-`;
+    const runId = crypto.randomUUID().slice(0, 8);
+    const ledgerSessionId = `bridge-organizer:${job.jobId}:chunk-${chunkNumber}:${runId}`;
+    const tracker = createOrganizerToolFailureTracker();
+    let memoryWrites = 0;
+    let newMemories = 0;
+
+    const failTool = (tool, { callId = '', saveId = '', readId = '' }, error) => {
+      const detail = redactSensitiveText(String(error?.message ?? error ?? '')).trim().slice(0, 500);
+      const message = `记忆工具 ${tool} 返回失败${detail ? `：${detail}` : ''}`;
+      tracker.recordFailure(tool, { callId, saveId, readId, message });
+      return `长期记忆操作失败：${detail || '未知错误'}`;
+    };
+
+    const res = await llmProviderService.runRouteToolLoop('memoryOrganizer', {
+      system: buildMemoryOrganizerSystemPrompt(),
+      messages: [{ role: 'user', content: task }],
+      tools: ORGANIZER_MEMORY_TOOLS,
+      toolChoice: 'auto',
+      purpose: 'memory-organizer',
+      sessionId: `qq-bridge-org-${runId}`,
+      temperature: 0.1,
+      maxSteps: 24,
+      canFallback: ({ executedAnyTool }) => !executedAnyTool && memoryWrites === 0,
+      onStepUsage: ({ step, retry = 0, providerId, model, usage }) => {
+        try {
+          tokenLedger.ingestSample({
+            sessionId: ledgerSessionId,
+            feature: 'memory',
+            provider: providerId,
+            model,
+            turn: chunkNumber,
+            step,
+            retry,
+            seq: -1,
+            usage,
+          });
+        } catch (error) {
+          log('桥接直调记忆整理用量记录失败', error?.message ?? error);
+        }
+      },
+      onToolCall: async ({ id, name, rawArguments }) => {
+        const rawName = String(name ?? '').trim();
+        if (!ORGANIZER_DIRECT_ALLOWED_TOOLS.has(rawName)) {
+          const safeName = redactSensitiveText(rawName || 'unknown').slice(0, 80);
+          tracker.recordFailure(safeName, {
+            callId: id,
+            message: `整理器禁止调用未授权工具：${safeName}`,
+          });
+          return '长期记忆操作失败：整理任务仅允许调用 memory_search、memory_read、memory_save、memory_replace、memory_forget。';
+        }
+        const tool = rawName;
+        let args;
+        try {
+          const parsed = rawArguments && String(rawArguments).trim() ? JSON.parse(rawArguments) : {};
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('工具参数必须是 JSON 对象');
+          }
+          args = parsed;
+        } catch (error) {
+          return failTool(tool, { callId: id }, error);
+        }
+
+        const callOrder = tracker.nextOrder();
+        const rawExternalId = typeof args.externalId === 'string' ? args.externalId.trim() : '';
+        const validExternalId = isOrganizerWrite(tool)
+          && rawExternalId.startsWith(itemPrefix)
+          && /^\d+$/.test(rawExternalId.slice(itemPrefix.length))
+          ? rawExternalId
+          : '';
+        const readId = tracker.readTargetKey(tool, args);
+
+        try {
+          if (tool === 'memory_search') {
+            const mode = args.mode ? String(args.mode).trim() : 'SEARCH_MODE_SEARCH';
+            if (!ORGANIZER_SEARCH_MODES.has(mode)) {
+              throw new Error(`不支持的检索模式：${mode}`);
+            }
+            const query = String(args.query ?? '').slice(0, 2000);
+            if (mode !== 'SEARCH_MODE_TIME' && !query.trim()) {
+              throw new Error('SEARCH_MODE_SEARCH 和 SEARCH_MODE_HYBRID 必须提供非空 query；仅按时间检索请使用 SEARCH_MODE_TIME 并提供 timeStart 或 timeEnd');
+            }
+            const origin = args.origin ? String(args.origin).trim() : undefined;
+            if (origin && origin !== 'qq' && origin !== 'assistant') {
+              throw new Error('origin 只能是 qq 或 assistant');
+            }
+            const limitNum = args.limit === undefined || args.limit === null || args.limit === ''
+              ? undefined
+              : Math.max(1, Math.min(20, Math.round(Number(args.limit))));
+            const result = await memoryGateway.search({
+              query,
+              limit: Number.isFinite(limitNum) ? limitNum : undefined,
+              origin,
+              mode,
+              timeStart: typeof args.timeStart === 'string' ? args.timeStart : undefined,
+              timeEnd: typeof args.timeEnd === 'string' ? args.timeEnd : undefined,
+            });
+            tracker.recordSuccess('memory_search', { callOrder });
+            return JSON.stringify(result, null, 2);
+          }
+
+          if (tool === 'memory_read') {
+            const memoryId = String(args.memoryId ?? '').trim();
+            if (!memoryId || memoryId.length > 300) {
+              throw new Error('memoryId 不能为空且不能超过 300 字符');
+            }
+            const record = await memoryGateway.read({ memoryId });
+            tracker.recordSuccess('memory_read', { callOrder, readId });
+            return JSON.stringify(record ?? {
+              found: false,
+              memoryId,
+              note: '该 ID 没有对应记忆。请重新检索并使用实际返回的 ID；无法找到时保留不确定性，不推断旧记录内容。',
+            }, null, 2);
+          }
+
+          if (tool === 'memory_save') {
+            const content = String(args.content ?? '').trim();
+            if (!content) throw new Error('content 不能为空');
+            if (!validExternalId) {
+              throw new Error(`externalId 缺失或格式无效，必须使用 ${itemPrefix}N（N 为正整数）`);
+            }
+            const origin = args.origin ? String(args.origin).trim() : 'assistant';
+            if (origin !== 'qq' && origin !== 'assistant') {
+              throw new Error('origin 只能是 qq 或 assistant');
+            }
+            const confidence = typeof args.confidence === 'string' && ORGANIZER_CONFIDENCE_VALUES.has(args.confidence.trim())
+              ? args.confidence.trim()
+              : undefined;
+            const metadata = {
+              sourceContext: typeof args.sourceContext === 'string' ? args.sourceContext.slice(0, 2000) : undefined,
+              confidence,
+              evidenceReferences: clampOrganizerStringArray(args.evidenceReferences, 20, 300),
+              supersedes: typeof args.supersedes === 'string' && args.supersedes.trim() ? args.supersedes.trim().slice(0, 300) : undefined,
+            };
+            if (typeof onMemoryWrite === 'function') onMemoryWrite();
+            const result = await memoryGateway.save({
+              content: content.slice(0, 20_000),
+              origin,
+              metadata,
+              tags: clampOrganizerStringArray(args.tags, 20, 80),
+              participants: clampOrganizerStringArray(args.participants, 20, 120),
+              observedAt: typeof args.observedAt === 'string' ? args.observedAt : undefined,
+              externalId: validExternalId,
+            });
+            const receipt = memoryOrganizerSaveResult('memory_save', result);
+            if (!receipt) {
+              return failTool('memory_save', { callId: id, saveId: validExternalId }, 'memory_save 返回值无法确认 A_Memorix 是否接收写入');
+            }
+            memoryWrites += 1;
+            newMemories += receipt.stored;
+            tracker.recordSuccess('memory_save', { callOrder, saveId: validExternalId });
+            return JSON.stringify(result, null, 2);
+          }
+
+          if (tool === 'memory_replace') {
+            const content = String(args.content ?? '').trim();
+            if (!content) throw new Error('content 不能为空');
+            if (!validExternalId) {
+              throw new Error(`externalId 缺失或格式无效，必须使用 ${itemPrefix}N（N 为正整数）`);
+            }
+            const memoryIds = parseOrganizerReplaceMemoryIds(args.memoryIds, args.memoryId);
+            if (!memoryIds) {
+              throw new Error('memoryIds 必须是 1 至 10 个非空 memoryId');
+            }
+            const origin = args.origin ? String(args.origin).trim() : undefined;
+            if (origin && origin !== 'qq' && origin !== 'assistant') {
+              throw new Error('origin 只能是 qq 或 assistant');
+            }
+            const confidence = typeof args.confidence === 'string' && ORGANIZER_CONFIDENCE_VALUES.has(args.confidence.trim())
+              ? args.confidence.trim()
+              : undefined;
+            const metadata = {
+              sourceContext: typeof args.sourceContext === 'string' ? args.sourceContext.slice(0, 2000) : undefined,
+              confidence,
+              evidenceReferences: clampOrganizerStringArray(args.evidenceReferences, 20, 300),
+            };
+            if (typeof onMemoryWrite === 'function') onMemoryWrite();
+            const result = await memoryGateway.replace({
+              memoryIds,
+              content: content.slice(0, 20_000),
+              origin,
+              metadata,
+              tags: clampOrganizerStringArray(args.tags, 20, 80),
+              participants: clampOrganizerStringArray(args.participants, 20, 120),
+              observedAt: typeof args.observedAt === 'string' ? args.observedAt : undefined,
+              externalId: validExternalId,
+              reason: String(args.reason || 'Consolidated by memory organizer').slice(0, 500),
+            });
+            const receipt = memoryOrganizerSaveResult('memory_replace', result);
+            if (!receipt) {
+              return failTool('memory_replace', { callId: id, saveId: validExternalId }, 'memory_replace 返回值无法确认 A_Memorix 是否接收写入');
+            }
+            memoryWrites += 1;
+            newMemories += receipt.stored;
+            tracker.recordSuccess('memory_replace', { callOrder, saveId: validExternalId });
+            return JSON.stringify(result, null, 2);
+          }
+
+          if (tool === 'memory_forget') {
+            const memoryId = String(args.memoryId ?? '').trim();
+            if (!memoryId || memoryId.length > 300) {
+              throw new Error('memoryId 不能为空且不能超过 300 字符');
+            }
+            const result = await memoryGateway.remove({
+              memoryId,
+              reason: typeof args.reason === 'string' ? args.reason.slice(0, 500) : undefined,
+            });
+            tracker.recordSuccess('memory_forget', { callOrder });
+            return JSON.stringify(result, null, 2);
+          }
+
+          throw new Error(`未知工具：${tool}`);
+        } catch (error) {
+          return failTool(tool, { callId: id, saveId: validExternalId, readId }, error);
+        }
+      },
+    });
+
+    const finalText = String(res.text ?? '');
+    if (tracker.hasFailures()) {
+      throw new Error(tracker.firstFailure() || '记忆工具调用存在未恢复的失败');
+    }
+    if (!finalText.includes('MEMORY_ORGANIZER_DONE')) {
+      throw new Error('整理模型未返回完成标记');
+    }
+    const noChange = finalText.includes('MEMORY_ORGANIZER_NO_CHANGE');
+    if (memoryWrites === 0 && !noChange) {
+      throw new Error('没有确认记忆写入，也没有确认本段无需写入');
+    }
+    if (memoryWrites > 0 && newMemories > 0 && noChange) {
+      throw new Error('整理模型同时报告无变化和新增记忆');
+    }
+    return {
+      memoryWrites,
+      newMemories,
+      noChange,
+      mode: 'provider',
+      providerId: res.providerId,
+      model: res.model,
+      steps: res.steps,
+      usage: res.usage,
+    };
+  }
+
   async function processMemoryOrganizerJob(job) {
     if (!memoryOrganizer || !memoryGateway.status().configured) throw new Error('长期记忆 Gateway 尚未就绪');
     const MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION = 3;
     const MAX_MEMORY_ORGANIZER_SESSION_TOKENS = 80_000;
     const day = job.day || memoryOrganizerDay();
+    const useDirect = llmProviderService.isRouteDirect('memoryOrganizer');
     // Existing receipts and external IDs refer to the original chunk boundaries.
     const evidenceVersion = organizerEvidenceVersion(job);
     let activeJob = memoryOrganizer.updateJob(job.jobId, {
@@ -3425,13 +3711,30 @@ async function main() {
         ...(Number.isSafeInteger(job.progress?.total) ? { total: job.progress.total } : {})
       }
     });
-    let organizerSessionId = activeJob.organizerSessionId || memoryOrganizer.sessionForDay(day) || '';
+    let organizerSessionId = useDirect
+      ? (activeJob.organizerSessionId || '')
+      : (activeJob.organizerSessionId || memoryOrganizer.sessionForDay(day) || '');
     let organizerSessionIds = [...new Set([
       ...(activeJob.organizerSessionIds ?? []),
       ...(activeJob.organizerSessionId ? [activeJob.organizerSessionId] : []),
       ...(organizerSessionId ? [organizerSessionId] : [])
     ])];
-    if (!activeJob.modelSelection) {
+    if (useDirect) {
+      const route = llmProviderService.getRoute('memoryOrganizer');
+      const resolvedModel = llmProviderService.resolveModel(route.providerId, route.modelId);
+      const effort = route.reasoningEffort || resolvedModel?.model?.reasoningEffort || '';
+      const directSelection = {
+        provider: route.providerId,
+        model: route.modelId,
+        ...(effort ? { reasoningEffort: effort } : {})
+      };
+      if (!activeJob.modelSelection
+          || activeJob.modelSelection.provider !== directSelection.provider
+          || activeJob.modelSelection.model !== directSelection.model
+          || (activeJob.modelSelection.reasoningEffort || '') !== (directSelection.reasoningEffort || '')) {
+        activeJob = memoryOrganizer.updateJob(activeJob.jobId, { modelSelection: directSelection });
+      }
+    } else if (!activeJob.modelSelection) {
       const modelSelection = await resolveMemoryOrganizerModel(activeJob.sourceSessionId);
       activeJob = memoryOrganizer.updateJob(activeJob.jobId, { modelSelection });
     }
@@ -3462,25 +3765,48 @@ async function main() {
     if (checkpointChunks > 0 && Number.isSafeInteger(previousProgress.total) && previousProgress.total !== chunks.length) {
       throw new Error('重试时源事件分段数量已变化；为避免幂等 ID 错位，保留任务待人工处理');
     }
-    const recoveredState = await readMemoryOrganizerCompletedChunks(organizerSessionIds, activeJob.jobId, chunks.length, { recovering: true });
-    const recoveredChunks = recoveredState.receipts;
-    let hostSession = recoveredState.lastPreset === 'memory-organizer';
-    if (recoveredState.lastPreset && !hostSession) throw new Error('已登记的整理会话使用了其他 preset');
-    if (hostSession) await ensureMemoryOrganizerSessionTitle(organizerSessionId, day, organizerSessionIds.length);
-    let sessionTurnCount = recoveredState.sessionTurnCount;
-    let sessionContextTokens = recoveredState.sessionContextTokens ?? 0;
-    let rotateBeforeNextChunk = Boolean(activeJob.progress?.rotateSession)
-      || recoveredState.needsRotation
-      || sessionTurnCount >= MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION
-      || sessionContextTokens >= MAX_MEMORY_ORGANIZER_SESSION_TOKENS
-      || /writer-held|already owned by an active write handle/i.test(String(activeJob.progress?.error ?? ''));
+    const recoveredChunks = new Map();
+    for (const [key, receipt] of Object.entries(activeJob.chunkReceipts ?? {})) {
+      const chunkNum = Number(key);
+      if (Number.isSafeInteger(chunkNum) && chunkNum >= 1 && chunkNum <= chunks.length) {
+        recoveredChunks.set(chunkNum, {
+          memoryWrites: Number(receipt.memoryWrites) || 0,
+          newMemories: Number(receipt.newMemories) || 0,
+          mode: receipt.mode || 'provider',
+        });
+      }
+    }
+    let hostSession = false;
+    let sessionTurnCount = 0;
+    let sessionContextTokens = 0;
+    let rotateBeforeNextChunk = false;
+    const needsDshRecovery = !useDirect
+      || (organizerSessionIds.length > 0 && recoveredChunks.size < chunks.length);
+    if (needsDshRecovery) {
+      const recoveredState = await readMemoryOrganizerCompletedChunks(organizerSessionIds, activeJob.jobId, chunks.length, { recovering: true });
+      for (const [chunkNum, receipt] of recoveredState.receipts) {
+        if (!recoveredChunks.has(chunkNum)) recoveredChunks.set(chunkNum, { ...receipt, mode: 'dsh' });
+      }
+      if (!useDirect) {
+        hostSession = recoveredState.lastPreset === 'memory-organizer';
+        if (recoveredState.lastPreset && !hostSession) throw new Error('已登记的整理会话使用了其他 preset');
+        if (hostSession) await ensureMemoryOrganizerSessionTitle(organizerSessionId, day, organizerSessionIds.length);
+        sessionTurnCount = recoveredState.sessionTurnCount;
+        sessionContextTokens = recoveredState.sessionContextTokens ?? 0;
+        rotateBeforeNextChunk = Boolean(activeJob.progress?.rotateSession)
+          || recoveredState.needsRotation
+          || sessionTurnCount >= MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION
+          || sessionContextTokens >= MAX_MEMORY_ORGANIZER_SESSION_TOKENS
+          || /writer-held|already owned by an active write handle/i.test(String(activeJob.progress?.error ?? ''));
+      }
+    }
     let completedChunks = checkpointChunks;
     let memoryWrites = 0;
     let newMemories = 0;
     for (let index = 0; index < checkpointChunks; index += 1) {
       const receipt = recoveredChunks.get(index + 1);
       if (!receipt) {
-        throw new Error(`任务已记录第 ${index + 1}/${chunks.length} 段完成，但每日整理 Session 没有对应的持久完成记录`);
+        throw new Error(`任务已记录第 ${index + 1}/${chunks.length} 段完成，但没有对应的持久完成记录`);
       }
       memoryWrites += receipt.memoryWrites;
       newMemories += receipt.newMemories;
@@ -3493,7 +3819,45 @@ async function main() {
         completedChunks = index + 1;
         memoryOrganizer.updateJob(activeJob.jobId, {
           status: 'organizing',
-          progress: { stage: `从每日整理 Session 恢复第 ${completedChunks}/${chunks.length} 段`, completed: completedChunks, total: chunks.length }
+          progress: {
+            stage: recovered.mode === 'provider'
+              ? `从本地记录恢复第 ${completedChunks}/${chunks.length} 段`
+              : `从每日整理 Session 恢复第 ${completedChunks}/${chunks.length} 段`,
+            completed: completedChunks,
+            total: chunks.length
+          }
+        });
+        continue;
+      }
+      memoryOrganizer.updateJob(activeJob.jobId, {
+        status: 'organizing',
+        progress: { stage: `整理第 ${index + 1}/${chunks.length} 段`, completed: completedChunks, total: chunks.length, error: '' }
+      });
+      const evidence = evidenceVersion === 1
+        ? chunks[index].filter(event => organizerToolLeafName(event.name) !== 'qq_list_stickers') : chunks[index];
+      const task = buildMemoryOrganizerTask(activeJob, evidence, index, chunks.length);
+      const onWrite = () => memoryOrganizer.updateJob(activeJob.jobId, {
+        status: 'writing', progress: { stage: `写入第 ${index + 1}/${chunks.length} 段记忆`, completed: completedChunks, total: chunks.length }
+      });
+      if (useDirect) {
+        const outcome = await runDirectMemoryOrganizerChunk(activeJob, task, index + 1, onWrite);
+        memoryWrites += outcome.memoryWrites;
+        newMemories += outcome.newMemories;
+        completedChunks = index + 1;
+        activeJob = memoryOrganizer.updateJob(activeJob.jobId, {
+          status: 'organizing',
+          chunkReceipts: {
+            [String(index + 1)]: {
+              memoryWrites: outcome.memoryWrites,
+              newMemories: outcome.newMemories,
+              noChange: outcome.noChange,
+              mode: 'provider',
+              providerId: outcome.providerId,
+              model: outcome.model,
+              completedAt: Date.now(),
+            }
+          },
+          progress: { stage: `已完成第 ${completedChunks}/${chunks.length} 段`, completed: completedChunks, total: chunks.length, rotateSession: false }
         });
         continue;
       }
@@ -3506,16 +3870,6 @@ async function main() {
         sessionTurnCount = 0;
         sessionContextTokens = 0;
       }
-      memoryOrganizer.updateJob(activeJob.jobId, {
-        status: 'organizing',
-        progress: { stage: `整理第 ${index + 1}/${chunks.length} 段`, completed: completedChunks, total: chunks.length, error: '' }
-      });
-      const evidence = evidenceVersion === 1
-        ? chunks[index].filter(event => organizerToolLeafName(event.name) !== 'qq_list_stickers') : chunks[index];
-      const task = buildMemoryOrganizerTask(activeJob, evidence, index, chunks.length);
-      const onWrite = () => memoryOrganizer.updateJob(activeJob.jobId, {
-        status: 'writing', progress: { stage: `写入第 ${index + 1}/${chunks.length} 段记忆`, completed: completedChunks, total: chunks.length }
-      });
       let outcome;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const reusedSession = Boolean(organizerSessionId && sessionTurnCount > 0);
@@ -3595,7 +3949,7 @@ async function main() {
     for (let index = 0; index < organizerSessionIds.length; index += 1) {
       await ensureMemoryOrganizerSessionTitle(organizerSessionIds[index], day, index + 1);
     }
-    memoryOrganizer.clearSessionForDay(day, organizerSessionId);
+    if (organizerSessionId) memoryOrganizer.clearSessionForDay(day, organizerSessionId);
     memoryOrganizer.updateJob(activeJob.jobId, {
       status: 'completed',
       error: '',

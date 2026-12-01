@@ -55,24 +55,32 @@ test('provider normalization, model kind defaults, and route validation enforce 
   assert.equal(fresh.routes.memoryCurator.implicit, true);
   assert.equal(fresh.routes.chatLearningText.mode, 'provider');
   assert.equal(fresh.routes.chatLearningVision.mode, 'provider');
-  assert.equal(fresh.routes.memoryOrganizer.mode, 'dsh');
+  assert.equal(fresh.routes.memoryOrganizer.mode, 'provider');
+  assert.equal(fresh.routes.memoryOrganizer.providerId, 'opencode-go');
+  assert.equal(fresh.routes.memoryOrganizer.modelId, 'gemini-4-argon');
+  assert.equal(fresh.routes.memoryOrganizer.implicit, true);
 
   // Implicit default falls back cleanly to DSH when unconfigured, and activates direct mode once key is ready.
   const noKeySvc = createLlmProviderService({ stateDir: '', getConfig: () => fresh, readDsh: () => '' });
   assert.equal(noKeySvc.isRouteDirect('memoryCurator'), false);
+  assert.equal(noKeySvc.isRouteDirect('memoryOrganizer'), false);
   const withKeySvc = createLlmProviderService({
     stateDir: '',
     getConfig: () => fresh,
     readDsh: (name) => (name === 'OPENCODE_API_KEY' ? 'oc-key-from-dsh' : ''),
   });
   assert.equal(withKeySvc.isRouteDirect('memoryCurator'), true);
-  const explicitDsh = normalizeLlmProvidersConfig({ routes: { memoryCurator: { mode: 'dsh' } } });
+  assert.equal(withKeySvc.isRouteDirect('memoryOrganizer'), true);
+  const explicitDsh = normalizeLlmProvidersConfig({
+    routes: { memoryCurator: { mode: 'dsh' }, memoryOrganizer: { mode: 'dsh' } },
+  });
   const dshSvc = createLlmProviderService({
     stateDir: '',
     getConfig: () => explicitDsh,
     readDsh: (name) => (name === 'OPENCODE_API_KEY' ? 'oc-key-from-dsh' : ''),
   });
   assert.equal(dshSvc.isRouteDirect('memoryCurator'), false);
+  assert.equal(dshSvc.isRouteDirect('memoryOrganizer'), false);
 
   // Default model kind is 'llm', and radio switch allows 'decision'.
   const added = validateProviderInput({
@@ -103,24 +111,27 @@ test('provider normalization, model kind defaults, and route validation enforce 
     models: [{ id: 'dec-1', kind: 'decision' }],
   }, fresh), /System One/);
 
-  // Route validation allows 'llm' models and rejects 'decision' models for generation tasks.
+  // Route validation allows 'llm' models and rejects 'decision' models for generation tasks (including memoryOrganizer).
   const routesOk = validateRoutesInput({
     routes: {
       memoryCurator: { mode: 'provider', providerId: 'dogeapi', modelId: 'gemini-4-hydrogen' },
       chatLearningText: { mode: 'provider', providerId: 'dogeapi', modelId: 'gemini-4-hydrogen' },
       chatLearningVision: { mode: 'provider', providerId: 'dogeapi', modelId: 'gemini-4-hydrogen' },
+      memoryOrganizer: { mode: 'provider', providerId: 'dogeapi', modelId: 'gemini-4-hydrogen' },
     },
   }, added.nextConfig);
   assert.equal(routesOk.nextConfig.routes.memoryCurator.mode, 'provider');
   assert.equal(routesOk.nextConfig.routes.memoryCurator.modelId, 'gemini-4-hydrogen');
+  assert.equal(routesOk.nextConfig.routes.memoryOrganizer.mode, 'provider');
+  assert.equal(routesOk.nextConfig.routes.memoryOrganizer.modelId, 'gemini-4-hydrogen');
 
   assert.throws(() => validateRoutesInput({
     routes: { memoryCurator: { mode: 'provider', providerId: 'dogeapi', modelId: 'fast-decider' } },
   }, added.nextConfig), /决策模型/);
 
   assert.throws(() => validateRoutesInput({
-    routes: { memoryOrganizer: { mode: 'provider', providerId: 'dogeapi', modelId: 'gemini-4-hydrogen' } },
-  }, added.nextConfig), /第二期/);
+    routes: { memoryOrganizer: { mode: 'provider', providerId: 'dogeapi', modelId: 'fast-decider' } },
+  }, added.nextConfig), /决策模型/);
 });
 
 test('OpenCode presets send official endpoints + x-opencode-session with honest User-Agent; custom rejects redirects', async () => {
@@ -563,4 +574,757 @@ test('resolveModelsListUrl and fetchRemoteModels handle OpenCode presets, custom
   assert.equal(seen[0].headers['user-agent'], 'qq-bridge/1.0');
   assert.equal(seen[0].headers.authorization, 'Bearer oc-models-key');
   assert.deepEqual(res.models.map((m) => m.id), ['a-model', 'b-model']);
+});
+
+test('runRouteToolLoop preserves reasoning/thought metadata across steps, sums usage, and guards mid-loop fallback', async () => {
+  const baseCfg = validateRoutesInput({
+    routes: {
+      memoryOrganizer: {
+        mode: 'provider',
+        providerId: 'opencode-go',
+        modelId: 'gemini-4-argon',
+        fallbackProviderId: 'opencode-go',
+        fallbackModelId: 'qwen3.8-flash',
+      },
+    },
+  }, normalizeLlmProvidersConfig(null)).nextConfig;
+
+  const sentPayloads = [];
+  const stepUsages = [];
+  const svc = createLlmProviderService({
+    stateDir: '',
+    getConfig: () => baseCfg,
+    readDsh: (name) => (name === 'OPENCODE_API_KEY' ? 'oc-tool-key' : ''),
+    transport: async (req) => {
+      const body = JSON.parse(req.body);
+      sentPayloads.push({ headers: req.headers, body });
+      if (sentPayloads.length === 1) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            model: 'gemini-4-argon',
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                reasoning_content: 'thinking step 1',
+                tool_calls: [{
+                  id: 'call_sig_1',
+                  type: 'function',
+                  extra_content: { google: { thought_signature: 'sig-abc-123' } },
+                  function: { name: 'echo_tool', arguments: '{"q":"hello"}' },
+                }],
+              },
+            }],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          model: 'gemini-4-argon',
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ALL DONE' } }],
+          usage: { prompt_tokens: 180, prompt_tokens_details: { cached_tokens: 80 }, completion_tokens: 15, total_tokens: 195 },
+        }),
+      };
+    },
+  });
+
+  const out = await svc.runRouteToolLoop('memoryOrganizer', {
+    system: 'sys prompt',
+    messages: [{ role: 'user', content: 'start' }],
+    tools: [{ type: 'function', function: { name: 'echo_tool', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }],
+    sessionId: 'qq-bridge-org-chunk1',
+    onStepUsage: (u) => stepUsages.push(u),
+    onToolCall: async ({ name, rawArguments }) => JSON.stringify({ echoed: name, args: JSON.parse(rawArguments) }),
+  });
+
+  assert.equal(out.ok, true);
+  assert.equal(out.text, 'ALL DONE');
+  assert.equal(out.steps, 2);
+  assert.equal(out.usedFallback, false);
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[0].headers['x-opencode-session'], 'qq-bridge-org-chunk1');
+  assert.equal(sentPayloads[1].headers['x-opencode-session'], 'qq-bridge-org-chunk1');
+  const secondMsgs = sentPayloads[1].body.messages;
+  assert.equal(secondMsgs[2].role, 'assistant');
+  assert.equal(secondMsgs[2].reasoning_content, 'thinking step 1');
+  assert.deepEqual(secondMsgs[2].tool_calls[0].extra_content, { google: { thought_signature: 'sig-abc-123' } });
+  assert.equal(secondMsgs[3].role, 'tool');
+  assert.equal(secondMsgs[3].tool_call_id, 'call_sig_1');
+  assert.equal(stepUsages.length, 2);
+  assert.equal(out.usage.inputTokens, 200);
+  assert.equal(out.usage.cacheReadTokens, 80);
+  assert.equal(out.usage.outputTokens, 35);
+
+  // Fallback allowed when primary fails BEFORE any tool runs.
+  const fbCalls = [];
+  const fbSvc = createLlmProviderService({
+    stateDir: '',
+    getConfig: () => baseCfg,
+    readDsh: (name) => (name === 'OPENCODE_API_KEY' ? 'oc-tool-key' : ''),
+    transport: async (req) => {
+      const body = JSON.parse(req.body);
+      fbCalls.push(body.model);
+      if (body.model === 'gemini-4-argon') {
+        return { status: 503, headers: {}, text: '{"error":{"message":"overloaded"}}' };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          model: body.model,
+          choices: [{ finish_reason: 'stop', message: { content: 'FALLBACK OK' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
+      };
+    },
+  });
+  const fbOut = await fbSvc.runRouteToolLoop('memoryOrganizer', {
+    messages: [{ role: 'user', content: 'go' }],
+    onToolCall: async () => '{}',
+  });
+  assert.equal(fbOut.usedFallback, true);
+  assert.equal(fbOut.model, 'qwen3.8-flash');
+  assert.deepEqual(fbCalls, ['gemini-4-argon', 'qwen3.8-flash']);
+
+  // Fallback MUST NOT trigger after a tool has already executed on the primary model.
+  let stepCount = 0;
+  const noFbModels = [];
+  const noFbSvc = createLlmProviderService({
+    stateDir: '',
+    getConfig: () => baseCfg,
+    readDsh: (name) => (name === 'OPENCODE_API_KEY' ? 'oc-tool-key' : ''),
+    transport: async (req) => {
+      const body = JSON.parse(req.body);
+      noFbModels.push(body.model);
+      stepCount += 1;
+      if (stepCount === 1) {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ id: 'c1', type: 'function', function: { name: 'echo_tool', arguments: '{}' } }],
+              },
+            }],
+          }),
+        };
+      }
+      return { status: 502, headers: {}, text: '{"error":{"message":"upstream dropped mid-turn"}}' };
+    },
+  });
+  await assert.rejects(
+    () => noFbSvc.runRouteToolLoop('memoryOrganizer', {
+      messages: [{ role: 'user', content: 'go' }],
+      onToolCall: async () => '{"ok":true}',
+    }),
+    /HTTP 502/
+  );
+  assert.deepEqual(noFbModels, ['gemini-4-argon', 'gemini-4-argon']);
+});
+
+test('bridge-direct memory-organizer runs 5-tool memoryGateway loop, persists chunkReceipts, tracks usage, and enforces invariants', async () => {
+  const jobId = 'manual:direct-org:1';
+  let scenario = 'happy';
+  let llmStep = 0;
+  const llmRequests = [];
+  const gwCalls = { search: [], read: [], save: [], replace: [], remove: [] };
+
+  const mockLlmServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    llmRequests.push(body);
+    llmStep += 1;
+
+    const send = (message, finishReason = 'stop', usage = { prompt_tokens: 150, completion_tokens: 30, total_tokens: 180 }) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ model: body.model, choices: [{ finish_reason: finishReason, message }], usage }));
+    };
+
+    if (scenario === 'happy') {
+      if (llmStep === 1) {
+        return send({
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 't1', type: 'function', function: { name: 'memory_search', arguments: JSON.stringify({ query: '饮料偏好', limit: 5, origin: 'qq' }) } },
+            { id: 't2', type: 'function', function: { name: 'memory_read', arguments: JSON.stringify({ memoryId: 'missing-id' }) } },
+            { id: 't3', type: 'function', function: { name: 'memory_read', arguments: JSON.stringify({ memoryId: 'mem-old-1' }) } },
+          ],
+        }, 'tool_calls');
+      }
+      if (llmStep === 2) {
+        // Deliberately send bad externalId first -> bridge rejects before Gateway and lets model self-correct.
+        return send({
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 't4', type: 'function', function: { name: 'memory_save', arguments: JSON.stringify({ content: '小明喜欢乌龙茶', origin: 'qq', externalId: 'bad-id' }) } },
+          ],
+        }, 'tool_calls');
+      }
+      if (llmStep === 3) {
+        const prevToolMsg = body.messages.at(-1);
+        assert.equal(prevToolMsg.role, 'tool');
+        assert.match(prevToolMsg.content, /externalId 缺失或格式无效/);
+        return send({
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            {
+              id: 't5',
+              type: 'function',
+              function: {
+                name: 'memory_save',
+                arguments: JSON.stringify({
+                  content: 'group:456 的小明（111）明确提到喜欢无糖乌龙茶。',
+                  origin: 'qq',
+                  tags: ['偏好'],
+                  participants: ['小明(111)'],
+                  sourceContext: 'sourceSession=src-main seq=0..1 group:456',
+                  confidence: 'firsthand',
+                  evidenceReferences: ['seq:0'],
+                  externalId: `qq-bridge:organizer:${jobId}:chunk-1:item-1`,
+                }),
+              },
+            },
+            {
+              id: 't6',
+              type: 'function',
+              function: {
+                name: 'memory_replace',
+                arguments: JSON.stringify({
+                  memoryIds: '["mem-old-1"]',
+                  content: '更新后的旧记录：小明常喝无糖乌龙茶与美式咖啡。',
+                  origin: 'qq',
+                  sourceContext: 'sourceSession=src-main seq=0..1 group:456',
+                  confidence: 'firsthand',
+                  evidenceReferences: ['seq:1'],
+                  externalId: `qq-bridge:organizer:${jobId}:chunk-1:item-2`,
+                  reason: '合并新偏好',
+                }),
+              },
+            },
+          ],
+        }, 'tool_calls');
+      }
+      return send({ role: 'assistant', content: '本段已整理完成。MEMORY_ORGANIZER_DONE' }, 'stop');
+    }
+
+    if (scenario === 'unauthorized_tool') {
+      if (llmStep === 1) {
+        return send({
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'bad1', type: 'function', function: { name: 'qq_send_message', arguments: '{"text":"hi"}' } }],
+        }, 'tool_calls');
+      }
+      return send({ role: 'assistant', content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' }, 'stop');
+    }
+
+    if (scenario === 'missing_done') {
+      return send({ role: 'assistant', content: '没有值得记录的新内容。' }, 'stop');
+    }
+
+    return send({ role: 'assistant', content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' }, 'stop');
+  });
+  await new Promise((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+  const baseOrigin = `http://127.0.0.1:${mockLlmServer.address().port}`;
+
+  const sourceRecords = [
+    { seq: 0, type: 'user/message', data: { content: '今天群友小明说他超爱无糖乌龙茶' } },
+    { seq: 1, type: 'assistant/message', data: { content: '记下了，他之前也说过常喝美式。' } },
+  ];
+
+  const h = await bridgeHarness({
+    config: {
+      llmProviders: {
+        providers: [{
+          id: 'local-org',
+          name: '本地整理供应商',
+          preset: 'custom',
+          baseUrl: `${baseOrigin}/v1/chat/completions`,
+          models: [{ id: 'org-llm', label: '整理模型', kind: 'llm', supportsImages: false }],
+        }],
+        routes: {
+          memoryOrganizer: { mode: 'provider', providerId: 'local-org', modelId: 'org-llm', timeoutMs: 30000 },
+        },
+      },
+    },
+    files: {
+      'state/desktop-agent.json': { sessionId: 'src-main', agentToken: 'a'.repeat(64) },
+      [`state/${LLM_PROVIDER_SECRETS_FILE}`]: { version: 1, keys: { 'local-org': 'org-secret-token-123' } },
+      'state/memory-organizer.json': {
+        version: 1,
+        sources: { 'src-main': { lastProcessedSeq: -1, lastScheduledSeq: 1 } },
+        sessionsByDay: {},
+        restScheduledDays: [],
+        jobs: [{
+          jobId,
+          kind: 'manual',
+          sourceSessionId: 'src-main',
+          fromSeq: -1,
+          throughSeq: 1,
+          triggerSeq: null,
+          day: '2026-12-01',
+          status: 'queued',
+          progress: { stage: '排队中', completed: 0, total: null },
+          modelSelection: null,
+          organizerSessionId: '',
+          organizerSessionIds: [],
+          createdAt: 1000,
+          updatedAt: 1000,
+          error: '',
+          result: null,
+        }],
+      },
+    },
+    globals: {
+      createAMemorixGateway: () => ({
+        status: () => ({ configured: true }),
+        search: async (params) => { gwCalls.search.push(params); return { items: [{ memoryId: 'mem-old-1', content: '小明喝美式' }] }; },
+        read: async (params) => {
+          gwCalls.read.push(params);
+          if (params.memoryId === 'missing-id') return null;
+          return { memoryId: params.memoryId, content: '小明喝美式', origin: 'qq' };
+        },
+        save: async (params) => { gwCalls.save.push(params); return { storedIds: ['mem-new-1'], skippedIds: [] }; },
+        replace: async (params) => { gwCalls.replace.push(params); return { memoryId: 'mem-rep-1', deletedIds: params.memoryIds, retainedIds: [] }; },
+        remove: async (params) => { gwCalls.remove.push(params); return { deleted: true, memoryId: params.memoryId }; },
+      }),
+    },
+  });
+
+  let dshSessionsCreated = 0;
+  h.api.sessions.create = async () => {
+    dshSessionsCreated += 1;
+    throw new Error('DSH organizer session must not be created in bridge-direct mode');
+  };
+  h.api.callUnary = async (method, params) => {
+    if (method === 'session/page' && params?.address?.sessionId === 'src-main') {
+      return { result: { ok: true, value: { records: sourceRecords, hasMore: false } } };
+    }
+    throw new Error(`unexpected DSH callUnary in direct organizer test: ${method}`);
+  };
+
+  const server = h.startConsoleServer();
+  try {
+    if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+    const consoleUrl = (p) => `http://127.0.0.1:${server.address().port}${p}`;
+    const consoleHeaders = { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token' };
+
+    await h.runMemoryOrganizerQueue();
+
+    assert.equal(dshSessionsCreated, 0);
+    assert.equal(llmRequests.length, 4);
+    // Strict 5-tool schema exposed to model.
+    assert.deepEqual(
+      llmRequests[0].tools.map((t) => t.function.name),
+      ['memory_search', 'memory_read', 'memory_save', 'memory_replace', 'memory_forget']
+    );
+    assert.equal(gwCalls.search.length, 1);
+    assert.equal(gwCalls.read.length, 2);
+    assert.equal(gwCalls.save.length, 1, 'invalid externalId save must be blocked before memoryGateway');
+    assert.equal(gwCalls.save[0].externalId, `qq-bridge:organizer:${jobId}:chunk-1:item-1`);
+    assert.equal(gwCalls.save[0].metadata.confidence, 'firsthand');
+    assert.equal(gwCalls.replace.length, 1);
+    assert.deepEqual(Array.from(gwCalls.replace[0].memoryIds), ['mem-old-1']);
+    assert.equal(gwCalls.replace[0].externalId, `qq-bridge:organizer:${jobId}:chunk-1:item-2`);
+
+    const persisted = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/memory-organizer.json'), 'utf8'));
+    const doneJob = persisted.jobs.find((j) => j.jobId === jobId);
+    assert.equal(doneJob.status, 'completed');
+    assert.deepEqual(doneJob.result, { memoryWrites: 2, newMemories: 2, noChange: false });
+    assert.equal(doneJob.organizerSessionId, '');
+    assert.deepEqual(doneJob.organizerSessionIds, []);
+    assert.equal(doneJob.modelSelection.provider, 'local-org');
+    assert.equal(doneJob.modelSelection.model, 'org-llm');
+    assert.equal(doneJob.chunkReceipts['1'].mode, 'provider');
+    assert.equal(doneJob.chunkReceipts['1'].memoryWrites, 2);
+    assert.equal(doneJob.chunkReceipts['1'].newMemories, 2);
+    assert.equal(doneJob.chunkReceipts['1'].providerId, 'local-org');
+    assert.equal(doneJob.chunkReceipts['1'].model, 'org-llm');
+
+    // Verify usage recorded into tokenLedger under feature='memory'.
+    const usageRes = await fetch(consoleUrl('/api/tokens/summary'), { headers: consoleHeaders });
+    assert.equal(usageRes.status, 200);
+    const usageJson = await usageRes.json();
+    const memFeature = usageJson.features.find((f) => f.key === 'memory');
+    assert.ok(memFeature, 'memory usage bucket must exist');
+    assert.equal(memFeature.steps, 4);
+    assert.equal(memFeature.buckets.cacheMiss, 600);
+    assert.equal(memFeature.buckets.output, 120);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+    await new Promise((resolve) => mockLlmServer.close(resolve));
+  }
+
+  // Separate crisp check for unauthorized tool rejection & missing DONE marker.
+  for (const [badScenario, expectedErr] of [
+    ['unauthorized_tool', /禁止调用未授权工具/],
+    ['missing_done', /未返回完成标记/],
+  ]) {
+    scenario = badScenario;
+    llmStep = 0;
+    const mockSrv2 = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      llmStep += 1;
+      const send = (message, finishReason = 'stop') => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ model: body.model, choices: [{ finish_reason: finishReason, message }] }));
+      };
+      if (scenario === 'unauthorized_tool') {
+        if (llmStep === 1) {
+          return send({
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'bad1', type: 'function', function: { name: 'qq_send_message', arguments: '{"text":"hi"}' } }],
+          }, 'tool_calls');
+        }
+        return send({ role: 'assistant', content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' });
+      }
+      return send({ role: 'assistant', content: '整理完毕但是忘了写标记' });
+    });
+    await new Promise((resolve) => mockSrv2.listen(0, '127.0.0.1', resolve));
+    const h2 = await bridgeHarness({
+      config: {
+        llmProviders: {
+          providers: [{
+            id: 'local-org',
+            name: '本地整理供应商',
+            preset: 'custom',
+            baseUrl: `http://127.0.0.1:${mockSrv2.address().port}/v1/chat/completions`,
+            models: [{ id: 'org-llm', kind: 'llm' }],
+          }],
+          routes: { memoryOrganizer: { mode: 'provider', providerId: 'local-org', modelId: 'org-llm' } },
+        },
+      },
+      files: {
+        'state/desktop-agent.json': { sessionId: 'src-bad', agentToken: 'a'.repeat(64) },
+        [`state/${LLM_PROVIDER_SECRETS_FILE}`]: { version: 1, keys: { 'local-org': 'k' } },
+        'state/memory-organizer.json': {
+          version: 1,
+          sources: { 'src-bad': { lastProcessedSeq: -1, lastScheduledSeq: 0 } },
+          sessionsByDay: {},
+          restScheduledDays: [],
+          jobs: [{
+            jobId: `manual:${badScenario}`,
+            kind: 'manual',
+            sourceSessionId: 'src-bad',
+            fromSeq: -1,
+            throughSeq: 0,
+            triggerSeq: null,
+            day: '2026-12-01',
+            status: 'queued',
+            progress: { stage: '排队中', completed: 0, total: null },
+            modelSelection: null,
+            organizerSessionId: '',
+            organizerSessionIds: [],
+            createdAt: 1000,
+            updatedAt: 1000,
+            error: '',
+            result: null,
+          }],
+        },
+      },
+      globals: { createAMemorixGateway: () => ({ status: () => ({ configured: true }) }) },
+    });
+    h2.api.callUnary = async (method) => {
+      if (method === 'session/page') {
+        return { result: { ok: true, value: { records: [{ seq: 0, type: 'user/message', data: { content: '测试消息' } }], hasMore: false } } };
+      }
+      throw new Error(`unexpected ${method}`);
+    };
+    try {
+      await h2.runMemoryOrganizerQueue();
+      const st = JSON.parse(fs.readFileSync(path.join(h2.temp, 'state/memory-organizer.json'), 'utf8'));
+      const failedJob = st.jobs.find((j) => j.jobId === `manual:${badScenario}`);
+      assert.equal(failedJob.status, 'failed');
+      assert.match(failedJob.error, expectedErr);
+      assert.deepEqual(failedJob.chunkReceipts, {});
+    } finally {
+      await h2.close();
+      await new Promise((resolve) => mockSrv2.close(resolve));
+    }
+  }
+});
+
+test('hybrid recovery: failed DSH organizer job resumes remaining chunk in bridge-direct mode without creating DSH sessions', async () => {
+  const jobId = 'rest:hybrid-src:1';
+  const bigText = '乙'.repeat(12000);
+  const sourceRecords = [
+    { seq: 0, type: 'user/message', data: { content: `第一段内容 ${bigText}` } },
+    { seq: 1, type: 'user/message', data: { content: `第二段内容 ${bigText}` } },
+  ];
+  const oldSessionRecords = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'user/message', data: { content: `整理任务 ${jobId}，当前是第 1/2 段` } },
+    { seq: 2, type: 'assistant/message', data: { content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' } },
+    { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { content: `整理任务 ${jobId}，当前是第 2/2 段` } },
+    { seq: 6, type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'context window exceeded' } } } },
+  ];
+
+  const directPrompts = [];
+  let llmStep = 0;
+  const mockLlmServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    llmStep += 1;
+    if (llmStep === 1) {
+      directPrompts.push(body.messages[1].content);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        model: body.model,
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: 'h1',
+              type: 'function',
+              function: {
+                name: 'memory_save',
+                arguments: JSON.stringify({
+                  content: '第二段的重要事实。',
+                  origin: 'assistant',
+                  externalId: `qq-bridge:organizer:${jobId}:chunk-2:item-1`,
+                }),
+              },
+            }],
+          },
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 },
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      model: body.model,
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '第二段完成。MEMORY_ORGANIZER_DONE' } }],
+      usage: { prompt_tokens: 120, completion_tokens: 10 },
+    }));
+  });
+  await new Promise((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+
+  const h = await bridgeHarness({
+    config: {
+      llmProviders: {
+        providers: [{
+          id: 'local-hybrid',
+          name: '本地混跑供应商',
+          preset: 'custom',
+          baseUrl: `http://127.0.0.1:${mockLlmServer.address().port}/v1/chat/completions`,
+          models: [{ id: 'hybrid-llm', kind: 'llm' }],
+        }],
+        routes: { memoryOrganizer: { mode: 'provider', providerId: 'local-hybrid', modelId: 'hybrid-llm' } },
+      },
+    },
+    files: {
+      'state/desktop-agent.json': { sessionId: 'hybrid-src', agentToken: 'a'.repeat(64) },
+      [`state/${LLM_PROVIDER_SECRETS_FILE}`]: { version: 1, keys: { 'local-hybrid': 'hyb-key' } },
+      'state/memory-organizer.json': {
+        version: 1,
+        sources: { 'hybrid-src': { lastProcessedSeq: -1, lastScheduledSeq: 1 } },
+        sessionsByDay: { '2026-12-01': 'org-old' },
+        restScheduledDays: ['2026-12-01'],
+        jobs: [{
+          jobId,
+          kind: 'rest',
+          sourceSessionId: 'hybrid-src',
+          fromSeq: -1,
+          throughSeq: 1,
+          triggerSeq: 1,
+          day: '2026-12-01',
+          status: 'failed',
+          progress: { stage: '整理失败，可重试', completed: 1, total: 2, evidenceVersion: 6, error: 'context window exceeded' },
+          modelSelection: { provider: 'dsh-old', model: 'old-m' },
+          organizerSessionId: 'org-old',
+          organizerSessionIds: ['org-old'],
+          createdAt: 1000,
+          updatedAt: 2000,
+          error: 'context window exceeded',
+          result: null,
+        }],
+      },
+    },
+    globals: {
+      createAMemorixGateway: () => ({
+        status: () => ({ configured: true }),
+        save: async () => ({ storedIds: ['mem-hyb-1'], skippedIds: [] }),
+      }),
+    },
+  });
+
+  let dshSessionsCreated = 0;
+  h.api.sessions.create = async () => {
+    dshSessionsCreated += 1;
+    throw new Error('must not create DSH session when finishing hybrid job via bridge-direct');
+  };
+  h.api.sessions.rename = async () => ({ result: { ok: true, value: {} } });
+  h.api.sessions.list = async () => ({
+    result: {
+      ok: true,
+      value: {
+        items: [{ sessionId: 'org-old', running: false, projections: { asOfSeq: oldSessionRecords.length - 1 } }],
+      },
+    },
+  });
+  h.api.readSessionState = async (sid) => (sid === 'org-old'
+    ? { cursor: oldSessionRecords.length - 1, active: false, running: false, queue: [] }
+    : null);
+  h.api.callUnary = async (method, params) => {
+    if (method === 'session/projections' && params.sessionId === 'org-old') {
+      return {
+        result: {
+          ok: true,
+          value: { asOfSeq: oldSessionRecords.length - 1, values: { agentPreset: 'memory-organizer' } },
+        },
+      };
+    }
+    if (method === 'session/page') {
+      const sid = params?.address?.sessionId;
+      const list = sid === 'hybrid-src' ? sourceRecords : (sid === 'org-old' ? oldSessionRecords : []);
+      return { result: { ok: true, value: { records: list, hasMore: false } } };
+    }
+    return { result: { ok: true, value: {} } };
+  };
+
+  const server = h.startConsoleServer();
+  try {
+    if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/memory/organizer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token' },
+      body: JSON.stringify({ action: 'retry', jobId }),
+    });
+    assert.equal(res.status, 200);
+    await h.runMemoryOrganizerQueue();
+
+    assert.equal(dshSessionsCreated, 0);
+    assert.equal(directPrompts.length, 1, 'only remaining chunk 2 should be sent to bridge-direct LLM');
+    assert.match(directPrompts[0], /当前是第 2\/2 段/);
+    const persisted = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/memory-organizer.json'), 'utf8'));
+    const doneJob = persisted.jobs.find((j) => j.jobId === jobId);
+    assert.equal(doneJob.status, 'completed');
+    assert.deepEqual(doneJob.result, { memoryWrites: 1, newMemories: 1, noChange: false });
+    assert.equal(doneJob.chunkReceipts['2'].mode, 'provider');
+    assert.equal(doneJob.chunkReceipts['2'].providerId, 'local-hybrid');
+    assert.equal(doneJob.chunkReceipts['2'].model, 'hybrid-llm');
+    assert.equal(doneJob.modelSelection.provider, 'local-hybrid');
+    assert.equal(doneJob.modelSelection.model, 'hybrid-llm');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+    await new Promise((resolve) => mockLlmServer.close(resolve));
+  }
+});
+
+test('bridge-direct organizer recovers interrupted multi-chunk job purely from local chunkReceipts without DSH sessions', async () => {
+  const jobId = 'manual:direct-resume:1';
+  const bigText = '丙'.repeat(12000);
+  const sourceRecords = [
+    { seq: 0, type: 'user/message', data: { content: `第一段 ${bigText}` } },
+    { seq: 1, type: 'user/message', data: { content: `第二段 ${bigText}` } },
+  ];
+  const seenPrompts = [];
+  const mockLlmServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    seenPrompts.push(body.messages[1].content);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      model: body.model,
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '本段无需写入。MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' } }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    }));
+  });
+  await new Promise((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+
+  const h = await bridgeHarness({
+    config: {
+      llmProviders: {
+        providers: [{
+          id: 'local-resume',
+          name: '本地恢复供应商',
+          preset: 'custom',
+          baseUrl: `http://127.0.0.1:${mockLlmServer.address().port}/v1/chat/completions`,
+          models: [{ id: 'resume-llm', kind: 'llm' }],
+        }],
+        routes: { memoryOrganizer: { mode: 'provider', providerId: 'local-resume', modelId: 'resume-llm' } },
+      },
+    },
+    files: {
+      'state/desktop-agent.json': { sessionId: 'resume-src', agentToken: 'a'.repeat(64) },
+      [`state/${LLM_PROVIDER_SECRETS_FILE}`]: { version: 1, keys: { 'local-resume': 'res-key' } },
+      'state/memory-organizer.json': {
+        version: 1,
+        sources: { 'resume-src': { lastProcessedSeq: -1, lastScheduledSeq: 1 } },
+        sessionsByDay: { '2026-12-01': 'unrelated-old-dsh-session' },
+        restScheduledDays: [],
+        jobs: [{
+          jobId,
+          kind: 'manual',
+          sourceSessionId: 'resume-src',
+          fromSeq: -1,
+          throughSeq: 1,
+          triggerSeq: null,
+          day: '2026-12-01',
+          // Interrupted mid-run before restart -> normalizeJob moves back to queued.
+          status: 'organizing',
+          progress: { stage: '已完成第 1/2 段', completed: 1, total: 2, evidenceVersion: 6 },
+          modelSelection: { provider: 'local-resume', model: 'resume-llm' },
+          organizerSessionId: '',
+          organizerSessionIds: [],
+          chunkReceipts: {
+            1: { memoryWrites: 2, newMemories: 1, noChange: false, mode: 'provider', providerId: 'local-resume', model: 'resume-llm', completedAt: 1500 },
+          },
+          createdAt: 1000,
+          updatedAt: 1500,
+          error: '',
+          result: null,
+        }],
+      },
+    },
+    globals: { createAMemorixGateway: () => ({ status: () => ({ configured: true }) }) },
+  });
+
+  h.api.callUnary = async (method, params) => {
+    if (method === 'session/page' && params?.address?.sessionId === 'resume-src') {
+      return { result: { ok: true, value: { records: sourceRecords, hasMore: false } } };
+    }
+    throw new Error(`must not query unrelated DSH session on pure direct resume: ${method} ${JSON.stringify(params)}`);
+  };
+
+  try {
+    await h.runMemoryOrganizerQueue();
+    assert.equal(seenPrompts.length, 1);
+    assert.match(seenPrompts[0], /当前是第 2\/2 段/);
+    const persisted = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/memory-organizer.json'), 'utf8'));
+    const doneJob = persisted.jobs.find((j) => j.jobId === jobId);
+    assert.equal(doneJob.status, 'completed');
+    assert.deepEqual(doneJob.result, { memoryWrites: 2, newMemories: 1, noChange: false });
+    assert.equal(doneJob.chunkReceipts['1'].memoryWrites, 2);
+    assert.equal(doneJob.chunkReceipts['2'].noChange, true);
+  } finally {
+    await h.close();
+    await new Promise((resolve) => mockLlmServer.close(resolve));
+  }
 });

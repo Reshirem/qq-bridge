@@ -18,6 +18,189 @@ const STATE_VERSION = 1;
 const JOB_STATUSES = new Set(['queued', 'reading', 'organizing', 'writing', 'completed', 'failed']);
 const MAX_RETAINED_JOBS = 300;
 
+/**
+ * OpenAI-compatible function tool definitions for the bridge-direct memory-organizer.
+ * Strictly mirrors the five memory tools in src/mcp-memory-safe.js (--organizer mode),
+ * keeping JSON Schema primitives portable across OpenCode / OpenAI / Gemini / DeepSeek relays.
+ */
+const ORGANIZER_WRITE_PROPERTIES = {
+  content: {
+    type: 'string',
+    description: '要保存的完整记忆，写清来源、说话人、关键事实与确定程度（1-20000 字符）',
+  },
+  tags: {
+    type: 'array',
+    items: { type: 'string' },
+    description: '可选检索标签（最多 20 项）',
+  },
+  participants: {
+    type: 'array',
+    items: { type: 'string' },
+    description: '可选涉及的人或主体（最多 20 项）',
+  },
+  observedAt: {
+    type: 'string',
+    description: '可选 ISO 观察时间',
+  },
+  sourceContext: {
+    type: 'string',
+    description: '来源上下文；写清源 DSH session 和事件序号，涉及 QQ 时写明来源会话 key（group:群号 或 private:QQ号）及相关说话人',
+  },
+  confidence: {
+    type: 'string',
+    enum: ['firsthand', 'reported', 'inferred', 'uncertain'],
+    description: '可选可信程度：亲自观察、他人陈述、推断或不确定',
+  },
+  evidenceReferences: {
+    type: 'array',
+    items: { type: 'string' },
+    description: '最多 20 项证据引用，写与该记忆直接相关的 DSH 事件序号、QQ 本地 seq 或 messageId 并去重',
+  },
+  externalId: {
+    type: 'string',
+    description: '必填稳定外部 ID（格式：qq-bridge:organizer:<jobId>:chunk-<段号>:item-<序号>），用于 A_Memorix 幂等去重',
+  },
+};
+
+export const ORGANIZER_MEMORY_TOOLS = Object.freeze([
+  {
+    type: 'function',
+    function: {
+      name: 'memory_search',
+      description: '按自然语言或时间范围检索 A_Memorix 长期记忆。准备写入前先检索同主题、同来源的旧记录；没有命中或来源不清不代表事情不存在。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: '用于检索的自然语言问题或关键词；普通/混合检索（SEARCH_MODE_SEARCH / SEARCH_MODE_HYBRID）必填，仅按时间检索（SEARCH_MODE_TIME）时可省略',
+          },
+          limit: {
+            type: 'integer',
+            description: '最多返回条数（1-20，默认 8）',
+          },
+          origin: {
+            type: 'string',
+            enum: ['qq', 'assistant'],
+            description: '按来源筛选；省略时搜索两类来源',
+          },
+          mode: {
+            type: 'string',
+            enum: ['SEARCH_MODE_SEARCH', 'SEARCH_MODE_TIME', 'SEARCH_MODE_HYBRID'],
+            description: '检索方式：默认 SEARCH_MODE_SEARCH；SEARCH_MODE_TIME 与 SEARCH_MODE_HYBRID 必须提供 timeStart 或 timeEnd',
+          },
+          timeStart: { type: 'string', description: '可选 ISO 起始时间' },
+          timeEnd: { type: 'string', description: '可选 ISO 结束时间' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_read',
+      description: '读取指定长期记忆的完整内容和来源信息。memoryId 必须原样使用 memory_search 或 memory_save 实际返回的 ID，不得猜测或传占位词。',
+      parameters: {
+        type: 'object',
+        properties: {
+          memoryId: {
+            type: 'string',
+            description: '工具实际返回的 memoryId；不得使用 PLACEHOLDER、see summary 等占位词或自行编造的 ID',
+          },
+        },
+        required: ['memoryId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_save',
+      description: '将值得长期保留的新信息写入 A_Memorix 共享记忆。QQ 内容标记 origin=qq，数字角色自身经历或直接会话标记 origin=assistant。必须携带符合本段编号格式的 externalId。',
+      parameters: {
+        type: 'object',
+        properties: {
+          ...ORGANIZER_WRITE_PROPERTIES,
+          origin: {
+            type: 'string',
+            enum: ['qq', 'assistant'],
+            description: '来源类别：qq 或 assistant（默认 assistant）',
+          },
+          supersedes: {
+            type: 'string',
+            description: '可选被明确更正的旧 memoryId；保留新旧关系供追溯，不会自动删除旧记录',
+          },
+        },
+        required: ['content', 'externalId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_replace',
+      description: '补充同一课题的新收获、更正过时事实，或将同主题同来源的 1 至 10 条已核实碎片合并为一条完整记忆。严禁跨 QQ 群/私聊合并；未经 memory_read 核实的 ID 严禁传入。',
+      parameters: {
+        type: 'object',
+        properties: {
+          ...ORGANIZER_WRITE_PROPERTIES,
+          memoryIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '已逐条用 memory_read 核实的旧 memoryId 列表（1 至 10 个）',
+          },
+          origin: {
+            type: 'string',
+            enum: ['qq', 'assistant'],
+            description: '省略时继承第一条旧记录的来源类别',
+          },
+          reason: {
+            type: 'string',
+            description: '更正或合并原因',
+          },
+        },
+        required: ['memoryIds', 'content', 'externalId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_forget',
+      description: '从长期记忆中删除指定记录。此操作不可恢复，先用 memory_read 确认 memoryId 指向的是要删除的记录。',
+      parameters: {
+        type: 'object',
+        properties: {
+          memoryId: { type: 'string', description: '要删除的 A_Memorix memoryId' },
+          reason: { type: 'string', description: '删除原因' },
+        },
+        required: ['memoryId'],
+      },
+    },
+  },
+]);
+
+function normalizeChunkReceipts(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, entry] of Object.entries(raw)) {
+    if (!/^[1-9]\d*$/.test(key) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const memoryWrites = Math.max(0, Math.round(Number(entry.memoryWrites) || 0));
+    const newMemories = Math.max(0, Math.round(Number(entry.newMemories) || 0));
+    const completedAt = Number.isFinite(Number(entry.completedAt)) ? Number(entry.completedAt) : Date.now();
+    out[key] = {
+      memoryWrites,
+      newMemories,
+      noChange: entry.noChange === true,
+      mode: entry.mode === 'dsh' ? 'dsh' : 'provider',
+      ...(typeof entry.providerId === 'string' && entry.providerId.trim() ? { providerId: entry.providerId.trim().slice(0, 64) } : {}),
+      ...(typeof entry.model === 'string' && entry.model.trim() ? { model: entry.model.trim().slice(0, 160) } : {}),
+      completedAt,
+    };
+  }
+  return out;
+}
+
 function safeSeq(value) {
   if (value === null || value === undefined || value === '') return null;
   const seq = Number(value);
@@ -82,6 +265,7 @@ function normalizeJob(value, { recoverInterrupted = false } = {}) {
       } : null,
     organizerSessionId,
     organizerSessionIds,
+    chunkReceipts: normalizeChunkReceipts(value.chunkReceipts),
     createdAt: Number.isFinite(Number(value.createdAt)) ? Number(value.createdAt) : Date.now(),
     updatedAt: Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : Date.now(),
     error: typeof value.error === 'string' ? value.error.slice(0, 1000) : '',
@@ -173,6 +357,7 @@ export function createMemoryOrganizerState(initialState, persist) {
       status: 'queued',
       progress: { stage: '排队中', completed: 0, total: null },
       modelSelection: null,
+      chunkReceipts: {},
       createdAt: timestamp,
       updatedAt: timestamp,
       error: '',
@@ -198,7 +383,10 @@ export function createMemoryOrganizerState(initialState, persist) {
       ...current,
       ...patch,
       updatedAt: Date.now(),
-      progress: patch.progress ? { ...current.progress, ...patch.progress } : current.progress
+      progress: patch.progress ? { ...current.progress, ...patch.progress } : current.progress,
+      chunkReceipts: patch.chunkReceipts
+        ? { ...(current.chunkReceipts ?? {}), ...patch.chunkReceipts }
+        : current.chunkReceipts
     });
     if (!next) throw new Error(`invalid memory organizer job update: ${String(jobId)}`);
     state.jobs[index] = next;
@@ -346,7 +534,8 @@ export function organizerEvidenceVersion(job) {
   // Once chunks can have receipts, their boundaries and external IDs are fixed.
   const hasChunks = Number.isSafeInteger(job.progress?.total)
     || Number(job.progress?.completed) > 0
-    || Boolean(job.organizerSessionId) || Boolean(job.organizerSessionIds?.length);
+    || Boolean(job.organizerSessionId) || Boolean(job.organizerSessionIds?.length)
+    || Boolean(job.chunkReceipts && Object.keys(job.chunkReceipts).length);
   return hasChunks ? (job.progress?.evidenceVersion ?? 1) : 6;
 }
 

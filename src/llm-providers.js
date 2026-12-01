@@ -257,8 +257,7 @@ export function normalizeLlmProvidersConfig(raw) {
       memoryCurator: normalizeRouteEntry(rawRoutes.memoryCurator, 120_000, defaultTextLlm),
       chatLearningText: normalizeRouteEntry(rawRoutes.chatLearningText, 120_000, defaultTextLlm),
       chatLearningVision: normalizeRouteEntry(rawRoutes.chatLearningVision, 180_000, defaultVisionLlm),
-      // Phase 2 will enable bridge-direct tool-calling loop for memoryOrganizer; keep normalized safely.
-      memoryOrganizer: { ...normalizeRouteEntry(rawRoutes.memoryOrganizer, 180_000, { providerId: '', modelId: '' }), mode: 'dsh', providerId: '', modelId: '' },
+      memoryOrganizer: normalizeRouteEntry(rawRoutes.memoryOrganizer, 180_000, defaultTextLlm),
     },
   };
 }
@@ -401,9 +400,6 @@ export function validateRoutesInput(body, currentConfig) {
     }
     const mode = item.mode === 'provider' ? 'provider' : (item.mode === 'dsh' || item.mode === undefined ? 'dsh' : '');
     if (!mode) throw new Error(`路由 ${key} 的运行模式必须是 dsh 或 provider`);
-    if (key === 'memoryOrganizer' && mode === 'provider') {
-      throw new Error('每日长期记忆整理的桥接直调模式将在第二期开放，当前请保持跟随 DSH');
-    }
     const providerId = cleanText(item.providerId, 64, '').toLowerCase();
     const modelId = cleanText(item.modelId, 160, '');
     const fallbackProviderId = cleanText(item.fallbackProviderId, 64, '').toLowerCase();
@@ -705,10 +701,50 @@ export async function fetchRemoteModels({
   };
 }
 
+function normalizeAssistantToolMessage(rawMessage) {
+  if (!rawMessage || typeof rawMessage !== 'object') {
+    return { toolCalls: [], assistantMessage: null };
+  }
+  const rawCalls = Array.isArray(rawMessage.tool_calls) ? rawMessage.tool_calls : [];
+  const toolCalls = [];
+  const wireCalls = [];
+  for (let i = 0; i < rawCalls.length; i += 1) {
+    const tc = rawCalls[i];
+    if (!tc || typeof tc !== 'object') continue;
+    const fn = tc.function && typeof tc.function === 'object' ? tc.function : null;
+    const name = cleanText(fn?.name ?? tc.name, 160, '');
+    if (!name) continue;
+    const id = cleanText(tc.id, 160, '') || `call_${i + 1}`;
+    const rawArgs = typeof fn?.arguments === 'string'
+      ? fn.arguments
+      : (fn?.arguments != null ? JSON.stringify(fn.arguments) : '{}');
+    toolCalls.push({ id, name, rawArguments: rawArgs });
+    const wire = {
+      id,
+      type: 'function',
+      function: { name, arguments: rawArgs },
+    };
+    // Preserve provider-specific thought/signature metadata required by Gemini/thinking relays across tool steps.
+    if (tc.extra_content !== undefined) wire.extra_content = tc.extra_content;
+    if (tc.thought_signature !== undefined) wire.thought_signature = tc.thought_signature;
+    wireCalls.push(wire);
+  }
+  const assistantMessage = {
+    role: 'assistant',
+    content: rawMessage.content === undefined ? (wireCalls.length ? null : '') : rawMessage.content,
+    ...(wireCalls.length ? { tool_calls: wireCalls } : {}),
+  };
+  if (rawMessage.reasoning_content !== undefined) assistantMessage.reasoning_content = rawMessage.reasoning_content;
+  if (rawMessage.reasoning !== undefined) assistantMessage.reasoning = rawMessage.reasoning;
+  if (rawMessage.extra_content !== undefined) assistantMessage.extra_content = rawMessage.extra_content;
+  if (rawMessage.thought_signature !== undefined) assistantMessage.thought_signature = rawMessage.thought_signature;
+  return { toolCalls, assistantMessage };
+}
+
 /**
  * Direct OpenAI-compatible Chat Completions request.
- * Supports OpenCode presets (official URL + x-opencode-session header + honest User-Agent)
- * and custom HTTP/HTTPS endpoints, including multimodal image_url content arrays.
+ * Supports OpenCode presets (official URL + x-opencode-session header + honest User-Agent),
+ * custom HTTP/HTTPS endpoints, multimodal image_url content arrays, and OpenAI function tools.
  */
 export async function callProviderChat({
   preset = 'custom',
@@ -717,6 +753,8 @@ export async function callProviderChat({
   model,
   system = '',
   messages = [],
+  tools = null,
+  toolChoice = null,
   temperature = null,
   maxTokens = null,
   reasoningEffort = '',
@@ -758,6 +796,10 @@ export async function callProviderChat({
     stream: false,
     messages: finalMessages,
   };
+  if (Array.isArray(tools) && tools.length) {
+    payload.tools = tools;
+    if (toolChoice) payload.tool_choice = toolChoice;
+  }
   if (typeof temperature === 'number' && Number.isFinite(temperature)) payload.temperature = temperature;
   if (typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens > 0) payload.max_tokens = Math.round(maxTokens);
   if (typeof reasoningEffort === 'string' && reasoningEffort.trim()) payload.reasoning_effort = reasoningEffort.trim();
@@ -819,8 +861,9 @@ export async function callProviderChat({
   }
   const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
   const text = extractChatText(choice?.message);
+  const { toolCalls, assistantMessage } = normalizeAssistantToolMessage(choice?.message);
   const usage = extractChatUsage(data?.usage);
-  if (!text.trim()) {
+  if (!text.trim() && toolCalls.length === 0) {
     return {
       ok: false,
       kind: 'empty',
@@ -838,8 +881,10 @@ export async function callProviderChat({
     latencyMs,
     model: cleanModel,
     returnedModel: String(data?.model || cleanModel),
-    finishReason: String(choice?.finish_reason || 'stop'),
+    finishReason: String(choice?.finish_reason || (toolCalls.length ? 'tool_calls' : 'stop')),
     text,
+    toolCalls,
+    assistantMessage,
     usage,
   };
 }
@@ -1091,6 +1136,133 @@ export function createLlmProviderService({
     throw lastError || new Error('桥接模型调用失败');
   }
 
+  async function runRouteToolLoop(routeKey, {
+    system = '',
+    messages = [],
+    tools = [],
+    toolChoice = 'auto',
+    onToolCall,
+    onStepUsage = null,
+    canFallback = null,
+    purpose = routeKey,
+    sessionId = '',
+    temperature = null,
+    maxTokens = null,
+    maxSteps = 24,
+    signal,
+  } = {}) {
+    if (typeof onToolCall !== 'function') throw new TypeError('onToolCall must be a function');
+    const route = getRoute(routeKey);
+    if (route.mode !== 'provider') {
+      throw new Error(`路由 ${routeKey} 当前未启用桥接直调模式`);
+    }
+    const targets = [{ providerId: route.providerId, modelId: route.modelId, isFallback: false }];
+    if (route.fallbackProviderId && route.fallbackModelId) {
+      targets.push({ providerId: route.fallbackProviderId, modelId: route.fallbackModelId, isFallback: true });
+    }
+    const stepCap = Math.max(1, Math.min(40, Math.round(Number(maxSteps) || 24)));
+    let lastError = null;
+
+    for (let tIdx = 0; tIdx < targets.length; tIdx += 1) {
+      const { providerId, modelId, isFallback } = targets[tIdx];
+      const resolved = resolveModel(providerId, modelId);
+      if (!resolved?.provider || !resolved?.model) {
+        lastError = new Error(`找不到配置的供应商或模型（${providerId}/${modelId}）`);
+        continue;
+      }
+      if (resolved.model.kind !== 'llm') {
+        lastError = new Error(`模型 ${providerId}/${modelId} 为决策模型，不能用于大语言模型任务`);
+        continue;
+      }
+      const effTemp = route.temperature ?? resolved.model.temperature ?? temperature;
+      const effMaxTokens = route.maxTokens ?? resolved.model.maxTokens ?? maxTokens;
+      const effReasoning = route.reasoningEffort || resolved.model.reasoningEffort || '';
+      const convo = Array.isArray(messages) ? messages.map((m) => ({ ...m })) : [];
+      const totalUsage = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, totalTokens: 0 };
+      let executedAnyTool = false;
+      let targetFailed = null;
+
+      for (let step = 1; step <= stepCap; step += 1) {
+        signal?.throwIfAborted();
+        const res = await callProviderChat({
+          preset: resolved.provider.preset,
+          baseUrl: resolved.provider.baseUrl,
+          key: resolved.provider.key,
+          model: resolved.model.id,
+          system,
+          messages: convo,
+          tools,
+          toolChoice: Array.isArray(tools) && tools.length ? toolChoice : null,
+          temperature: effTemp,
+          maxTokens: effMaxTokens,
+          reasoningEffort: effReasoning,
+          timeoutMs: route.timeoutMs,
+          sessionId: cleanText(sessionId, 80, '') || `qq-bridge-${cleanText(purpose, 40, 'llm')}`,
+          signal,
+          transport,
+        });
+        if (res.usage) {
+          for (const k of Object.keys(totalUsage)) {
+            totalUsage[k] += Math.max(0, Number(res.usage[k]) || 0);
+          }
+          if (typeof onStepUsage === 'function') {
+            try {
+              onStepUsage({ step, retry: tIdx, providerId: resolved.provider.id, model: resolved.model.id, usage: res.usage });
+            } catch {}
+          }
+        }
+        if (!res.ok) {
+          if (res.kind === 'aborted' || signal?.aborted) {
+            const abortErr = new Error(res.message || '模型请求已取消');
+            abortErr.name = 'AbortError';
+            abortErr.usage = totalUsage;
+            throw abortErr;
+          }
+          targetFailed = Object.assign(new Error(res.message || '模型调用失败'), { usage: totalUsage, status: res.status });
+          break;
+        }
+        if (!res.toolCalls || res.toolCalls.length === 0) {
+          return {
+            ok: true,
+            text: res.text,
+            steps: step,
+            providerId: resolved.provider.id,
+            providerName: resolved.provider.name,
+            model: resolved.model.id,
+            returnedModel: res.returnedModel,
+            finishReason: res.finishReason,
+            usage: totalUsage,
+            usedFallback: isFallback,
+          };
+        }
+        convo.push(res.assistantMessage);
+        executedAnyTool = true;
+        for (const tc of res.toolCalls) {
+          signal?.throwIfAborted();
+          const out = await onToolCall({ id: tc.id, name: tc.name, rawArguments: tc.rawArguments, step });
+          convo.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: typeof out === 'string' ? out : String(out?.content ?? ''),
+          });
+        }
+      }
+
+      if (!targetFailed) {
+        targetFailed = Object.assign(new Error(`工具调用超过 ${stepCap} 步仍未输出最终答复`), { usage: totalUsage });
+      }
+      lastError = targetFailed;
+      const allowNext = tIdx + 1 < targets.length
+        && (typeof canFallback === 'function' ? canFallback({ executedAnyTool, error: targetFailed }) : !executedAnyTool);
+      if (allowNext) {
+        log(`[llm-providers] ${routeKey} 主模型 ${providerId}/${modelId} 失败（${redactText(targetFailed.message).slice(0, 180)}），尝试备选 ${targets[tIdx + 1].providerId}/${targets[tIdx + 1].modelId}`);
+        continue;
+      }
+      throw targetFailed;
+    }
+    throw lastError || new Error('桥接工具调用失败');
+  }
+
   function resolveDraftOrSavedProvider({ providerId = '', draftProvider = null } = {}) {
     if (draftProvider && typeof draftProvider === 'object') {
       const preset = Object.hasOwn(LLM_PROVIDER_PRESETS, draftProvider.preset) ? draftProvider.preset : 'custom';
@@ -1288,6 +1460,7 @@ export function createLlmProviderService({
     isRouteDirect,
     isRouteReady,
     runRouteChat,
+    runRouteToolLoop,
     fetchProviderModels,
     testProviderModel,
   };

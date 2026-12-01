@@ -2895,10 +2895,18 @@ function renderMemoryOrganizerJobs() {
     const organizerLine = document.createElement('p');
     organizerLine.className = 'meta memory-organizer-job-target';
     const organizerSessions = Array.isArray(job.organizerSessions) ? job.organizerSessions : [];
+    const directReceipts = Object.values(job.chunkReceipts || {}).filter(r => r && r.mode === 'provider');
+    const directModelLabel = job.modelSelection?.provider && job.modelSelection?.model
+      ? `${job.modelSelection.provider}/${job.modelSelection.model}`
+      : '桥接供应商';
     if (organizerSessions.length) {
-      organizerLine.textContent = `整理目标会话：${organizerSessions.map(session => `${session.title || '未命名整理会话'} · ${memoryOrganizerTimestamp(session.updatedAt)} · ${session.sessionId}`).join('；')}`;
+      const directNote = directReceipts.length ? `；桥接直调已完成 ${directReceipts.length} 段` : '';
+      organizerLine.textContent = `整理目标会话：${organizerSessions.map(session => `${session.title || '未命名整理会话'} · ${memoryOrganizerTimestamp(session.updatedAt)} · ${session.sessionId}`).join('；')}${directNote}`;
     } else if (job.organizerSessionId) {
-      organizerLine.textContent = `整理目标会话：${job.organizerSessionId}`;
+      const directNote = directReceipts.length ? `；桥接直调已完成 ${directReceipts.length} 段` : '';
+      organizerLine.textContent = `整理目标会话：${job.organizerSessionId}${directNote}`;
+    } else if (directReceipts.length) {
+      organizerLine.textContent = `执行方式：桥接直调（${directModelLabel} · 不创建 DSH 后台会话）`;
     } else {
       organizerLine.textContent = '整理目标会话：尚未创建';
     }
@@ -3723,6 +3731,7 @@ function syncLlmRoutesVisibility() {
     ['llmRouteCuratorMode', 'llmRouteCuratorFields'],
     ['llmRouteLearnTextMode', 'llmRouteLearnTextFields'],
     ['llmRouteLearnVisionMode', 'llmRouteLearnVisionFields'],
+    ['llmRouteOrganizerMode', 'llmRouteOrganizerFields'],
   ];
   for (const [modeId, fieldsId] of pairs) {
     llmEl(fieldsId).hidden = llmEl(modeId).value !== 'provider';
@@ -4071,16 +4080,17 @@ function renderLlmRoutesForm(registry) {
   const routes = registry?.routes || {};
   const llmModels = registry?.llmModels || [];
   const specs = [
-    { key: 'memoryCurator', mode: 'llmRouteCuratorMode', model: 'llmRouteCuratorModel', fb: 'llmRouteCuratorFallback', timeout: 'llmRouteCuratorTimeout', vision: false },
-    { key: 'chatLearningText', mode: 'llmRouteLearnTextMode', model: 'llmRouteLearnTextModel', fb: 'llmRouteLearnTextFallback', timeout: 'llmRouteLearnTextTimeout', vision: false },
-    { key: 'chatLearningVision', mode: 'llmRouteLearnVisionMode', model: 'llmRouteLearnVisionModel', fb: 'llmRouteLearnVisionFallback', timeout: 'llmRouteLearnVisionTimeout', vision: true },
+    { key: 'memoryCurator', mode: 'llmRouteCuratorMode', model: 'llmRouteCuratorModel', fb: 'llmRouteCuratorFallback', timeout: 'llmRouteCuratorTimeout', vision: false, defaultTimeout: 120000 },
+    { key: 'chatLearningText', mode: 'llmRouteLearnTextMode', model: 'llmRouteLearnTextModel', fb: 'llmRouteLearnTextFallback', timeout: 'llmRouteLearnTextTimeout', vision: false, defaultTimeout: 120000 },
+    { key: 'chatLearningVision', mode: 'llmRouteLearnVisionMode', model: 'llmRouteLearnVisionModel', fb: 'llmRouteLearnVisionFallback', timeout: 'llmRouteLearnVisionTimeout', vision: true, defaultTimeout: 180000 },
+    { key: 'memoryOrganizer', mode: 'llmRouteOrganizerMode', model: 'llmRouteOrganizerModel', fb: 'llmRouteOrganizerFallback', timeout: 'llmRouteOrganizerTimeout', vision: false, defaultTimeout: 180000 },
   ];
   for (const spec of specs) {
     const r = routes[spec.key] || {};
     llmEl(spec.mode).value = r.mode === 'dsh' ? 'dsh' : 'provider';
     populateLlmRouteModelSelect(spec.model, llmModels, r.providerId, r.modelId, { allowEmpty: false, visionHint: spec.vision });
     populateLlmRouteModelSelect(spec.fb, llmModels, r.fallbackProviderId, r.fallbackModelId, { allowEmpty: true, emptyLabel: '不使用备选模型', visionHint: spec.vision });
-    llmEl(spec.timeout).value = Number(r.timeoutMs || 120000);
+    llmEl(spec.timeout).value = Number(r.timeoutMs || spec.defaultTimeout);
   }
   syncLlmRoutesVisibility();
 }
@@ -4172,6 +4182,7 @@ async function saveLlmRoutes() {
         memoryCurator: buildOne('llmRouteCuratorMode', 'llmRouteCuratorModel', 'llmRouteCuratorFallback', 'llmRouteCuratorTimeout'),
         chatLearningText: buildOne('llmRouteLearnTextMode', 'llmRouteLearnTextModel', 'llmRouteLearnTextFallback', 'llmRouteLearnTextTimeout'),
         chatLearningVision: buildOne('llmRouteLearnVisionMode', 'llmRouteLearnVisionModel', 'llmRouteLearnVisionFallback', 'llmRouteLearnVisionTimeout'),
+        memoryOrganizer: buildOne('llmRouteOrganizerMode', 'llmRouteOrganizerModel', 'llmRouteOrganizerFallback', 'llmRouteOrganizerTimeout'),
       },
     });
     if (!resp.ok) throw new Error(resp.error || '保存失败');
@@ -4375,7 +4386,7 @@ llmEl('llmFetchModelsConfirmBtn').addEventListener('click', () => {
 });
 llmEl('llmProvSaveBtn').addEventListener('click', () => { void saveLlmProvider(); });
 llmEl('llmProvResetBtn').addEventListener('click', resetLlmProviderEditor);
-for (const modeId of ['llmRouteCuratorMode', 'llmRouteLearnTextMode', 'llmRouteLearnVisionMode']) {
+for (const modeId of ['llmRouteCuratorMode', 'llmRouteLearnTextMode', 'llmRouteLearnVisionMode', 'llmRouteOrganizerMode']) {
   llmEl(modeId).addEventListener('change', syncLlmRoutesVisibility);
 }
 llmEl('llmRoutesSaveBtn').addEventListener('click', () => { void saveLlmRoutes(); });

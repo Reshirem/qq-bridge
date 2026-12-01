@@ -277,9 +277,9 @@
         "timeoutMs": 180000
       },
       "memoryOrganizer": {
-        "mode": "dsh",
-        "providerId": "",
-        "modelId": "",
+        "mode": "provider",
+        "providerId": "opencode-go",
+        "modelId": "gemini-4-argon",
         "fallbackProviderId": "",
         "fallbackModelId": "",
         "timeoutMs": 180000

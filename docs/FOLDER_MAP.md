@@ -27,7 +27,7 @@
 | `qq-card.js` | QQ Ark/JSON 卡片消息的安全解析与单行摘要格式化 |
 | `qq-message-reference.js` / `qq-image-references.js` | QQ 消息定位（`id:` / `seq:本地序号@缓存标识`）解析，以及已读图片/视频的会话内有界 `imageRef`/`videoRef` 登记 |
 | `autonomy-policy.js` / `sleep-schedule.js` | 不依赖运行时状态的 QQ 注意信号分类规则，以及桥接本地时区的每日睡眠/起床闹钟计算 |
-| `decision-client.js` / `decision-service.js` / `llm-providers.js` | 桥接侧统一模型供应商与模型库（OpenCode Go/Console 预设与自定义 OpenAI 兼容端点，模型按 `llm` / `decision` 区分，隔离密钥存 `state/llm-provider-secrets.json`，供决策模型与桥接直调的旧记忆回顾/黑话/人物/表情学习复用）、统一 400/429 熔断、角色唤醒画像自动提炼缓存，以及群聊读空气/旧记忆粗筛/表情预筛编排 |
+| `decision-client.js` / `decision-service.js` / `llm-providers.js` | 桥接侧统一模型供应商与模型库（OpenCode Go/Console 预设与自定义 OpenAI 兼容端点，模型按 `llm` / `decision` 区分，隔离密钥存 `state/llm-provider-secrets.json`，供决策模型与桥接直调的旧记忆回顾/黑话/人物/表情学习及每日长期记忆整理复用，支持多轮工具调用循环）、统一 400/429 熔断、角色唤醒画像自动提炼缓存，以及群聊读空气/旧记忆粗筛/表情预筛编排 |
 | `dsh-client.js` / `dsh-diagnostics.js` / `dsh-mcp-management.js` | DSH API/鉴权/事件流客户端、主会话工具错误/图片接纳/模型重试有界诊断，以及 DSH MCP manager 状态订阅、探测与定向重连 |
 | `background-sessions.js` | DSH Host 后台分组会话（长期记忆整理、后台学习、商城整包分析）创建、模型选择、持久事件读取与空闲归档 |
 | `mcp-qq.js` | `mcp__qq__*` QQ 消息、合并转发、分级看图、视频抽帧、表情、戳一戳、当前通道状态及主动休息工具 |
@@ -35,7 +35,7 @@
 | `mcp-memory-safe.js` / `a-memorix-gateway.js` / `a-memorix-readonly.js` | A_Memorix Gateway 客户端、受全局 agent token 保护的 DSH 五个记忆工具，以及 WebUI 全量原始段落的本机 SQLite 只读适配器 |
 | `dev-tasks.js` / `mcp-dev.js` / `dev-worker.js` / `dev-models.js` | 编程交接队列：队列校验与原子落盘、`mcp__dev__*` 写入前端（主会话只写 plan）、独立常驻子服务（直调本机 opencode 改代码/重启/判活）、opencode CLI 解析、模型目录与思考档（`opencode models` + `api GET /api/model`） |
 | `memory-curator.js` / `curator-tool-guard.mjs` / `dsh-headless.js` | 存量记忆分组、版本核验、可恢复写入与撤销，无工具回顾守卫，以及后台任务共享的 CLI 和模型选择 |
-| `memory-organizer.js` / `memory-organizer-tool-guard.mjs` | 休息后每日独立长期记忆整理队列、DSH 持久事件证据提取（含桌面工具结果压缩）与整理专用工具守卫 |
+| `memory-organizer.js` / `memory-organizer-tool-guard.mjs` | 休息后每日独立长期记忆整理队列、本地分段回执（`chunkReceipts`）、桥接直调 5 工具定义、DSH 持久事件证据提取（含桌面工具结果压缩）与整理专用工具守卫 |
 | `media-normalize.js` / `media-detail.js` / `media-video.js` / `ffmpeg-resolve.js` / `forward.js` | 预览缩图与 GIF 抽帧拼图、`qq_get_image_detail` 单图原图读取/重编码/EXIF 正向裁剪、`qq_get_message_video` 视频 FFmpeg 多帧抽帧拼图、通用 FFmpeg 路径解析与合并转发处理 |
 | `sticker-lib.js` / `sticker-memory.js` | QQ 账号收藏表情读取/发送辅助，以及表情目录到独立 A_Memorix `qq-bridge-stickers` 空间的语义索引投影 |
 | `market-packs.js` / `market-analysis.js` | 腾讯商城表情包目录读取、收录/移除管理，以及整包视觉分析会话调度 |

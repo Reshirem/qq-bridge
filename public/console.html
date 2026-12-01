@@ -831,7 +831,7 @@
     </section>
 <section id="section-llm-routes" data-page="providers" hidden class="card span-all">
       <h2>后台任务模型分配</h2>
-      <p class="meta">默认使用「桥接直调」（未配齐对应供应商密钥前自动平滑回退 DSH，也可手动切回「跟随 DSH」）。桥接直调直接向所选供应商发无工具 HTTP 请求，不占主会话、不刷 DSH 后台会话，用量照常记入「令牌与花费」看板；下拉框仅列出上方供应商中类型为<strong>大语言模型</strong>的条目。</p>
+      <p class="meta">默认使用「桥接直调」（未配齐对应供应商密钥前自动平滑回退 DSH，也可手动切回「跟随 DSH」）。桥接直调由 qq-bridge 直接向所选供应商发起请求（旧记忆回顾与黑话学习为无工具请求；每日长期记忆整理仅暴露 5 个长期记忆工具并直连记忆 Gateway，每段独立上下文），不占主会话、不刷 DSH 后台会话，用量照常记入「令牌与花费」看板；下拉框仅列出上方供应商中类型为<strong>大语言模型</strong>的条目。</p>
 
       <details class="settings-group" open>
         <summary>旧记忆回顾（memory-curator）</summary>
@@ -885,10 +885,21 @@
         </div>
       </details>
 
-      <details class="settings-group">
+      <details class="settings-group" open>
         <summary>每日长期记忆整理（memory-organizer）</summary>
         <div class="settings-content">
-          <p class="meta">每日长期记忆整理依赖多轮记忆工具调用（<code>memory_search/read/save/replace/forget</code>）与分段断点回执，当前保持「跟随 DSH」，将在第二期补齐桥接侧工具循环后开放直调分配。</p>
+          <p class="meta">桥接直调每段使用全新独立上下文，仅向模型暴露 5 个长期记忆工具（<code>memory_search/read/save/replace/forget</code>）并直接调用 A_Memorix Gateway，不创建 DSH 后台整理会话、不会跨段累积上下文，分段完成回执持久化到本地并兼容恢复旧 DSH 断点；请选择支持函数/工具调用（Tool Calling）的大语言模型。</p>
+          <div class="knowledge-form">
+            <label for="llmRouteOrganizerMode">运行方式<select id="llmRouteOrganizerMode">
+              <option value="provider">桥接直调（默认・从供应商库选支持工具调用的大语言模型）</option>
+              <option value="dsh">跟随 DSH（兼容回退）</option>
+            </select></label>
+            <div id="llmRouteOrganizerFields" class="knowledge-form">
+              <label for="llmRouteOrganizerModel">主模型<select id="llmRouteOrganizerModel"></select></label>
+              <label for="llmRouteOrganizerFallback">备选回退模型（可选）<select id="llmRouteOrganizerFallback"></select></label>
+              <label for="llmRouteOrganizerTimeout">单步超时（ms）<input id="llmRouteOrganizerTimeout" type="number" min="5000" max="600000" step="1000"></label>
+            </div>
+          </div>
         </div>
       </details>
 
