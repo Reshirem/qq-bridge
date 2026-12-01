@@ -699,3 +699,27 @@ test('qq_get_image_detail stops nudging smaller crops once representation is alr
   assert.match(cropped.content[0].text, /勿反复微调坐标重裁/);
   assert.doesNotMatch(cropped.content[0].text, /请从原图裁剪更小区域/);
 });
+
+test('qq_send_message surfaces per-item sent/unknown/skipped results and anti-duplicate guidance on partial failure', async () => {
+  const callTool = loadQQTools(async () => Response.json({
+    ok: false,
+    error: 'QQ 第 2/3 条发送结果未知（已成功 1 条，已中止后续 1 条）：QQ 请求超时，操作结果未知',
+    key: 'group:456',
+    sent: 1,
+    failed: 0,
+    unknown: 1,
+    skipped: 1,
+    results: [
+      { index: 0, status: 'sent', messageId: '9201' },
+      { index: 1, status: 'unknown', error: 'QQ 请求超时，操作结果未知' },
+      { index: 2, status: 'skipped' },
+    ],
+  }, { status: 500 }));
+  const res = await callTool('qq_send_message', { key: 'group:456', messages: ['a', 'b', 'c'] });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /9201/);
+  assert.match(res.content[0].text, /"status":"unknown"/);
+  assert.match(res.content[0].text, /"status":"skipped"/);
+  assert.match(res.content[0].text, /请勿重复发送/);
+  assert.match(res.content[0].text, /qq_get_conversation_history/);
+});

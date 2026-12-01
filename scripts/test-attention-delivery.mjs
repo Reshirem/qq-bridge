@@ -781,3 +781,342 @@ test('non-private wake attaches otherUnread metadata sorted hot-first; pure priv
     assert.match(h.calls.prompts.at(-1).content[0].text, /【其他未读：group:575\(3条,热\)、group:906\(9条\)】/);
   } finally { await h.close(); }
 });
+
+test('active turn splits P1 steer from queued P2/P3 and flushes deferred P2 after turn/end', async () => {
+  const { h, clock, sessionId, setRunning } = await fixture();
+  try {
+    h.queueDesktopAttentionSignal(signal('group:456', 1));
+    h.queueDesktopAttentionSignal({
+      key: 'group:789', kind: 'group', id: '789', reason: 'groupFollowup',
+      sender: '群友B', senderId: '222', messageId: '7002', seq: null,
+    });
+    await h.flushAttentionNow();
+    assert.equal(h.calls.prompts.length, 1);
+    assert.equal(h.calls.prompts[0].mode, 'steer');
+    assert.match(h.calls.prompts[0].content[0].text, /group:456/);
+    assert.doesNotMatch(h.calls.prompts[0].content[0].text, /group:789/);
+    assert.deepEqual(Array.from(h.attentionSnapshot().queue, (q) => q.key), ['group:789']);
+
+    // Turn ends -> 5s settle -> deferred P2 flushes cleanly via queue
+    setRunning(false);
+    await deliverFrame(h, turnEnd(sessionId, 'completed'));
+    assert.equal(h.attentionSnapshot().lifecycle, 'active');
+    assert.equal(clock.has(5_000), true);
+    clock.run(5_000);
+    await h.flushAttentionNow();
+    assert.equal(h.calls.prompts.length, 2);
+    assert.equal(h.calls.prompts[1].mode, 'queue');
+    assert.match(h.calls.prompts[1].content[0].text, /group:789.*热群新消息/);
+  } finally { await h.close(); }
+});
+
+test('concurrent turn/start during flush preparation blocks passive P2/P3 steer and requeues until turn/end', async () => {
+  const { h, clock, sessionId, setRunning } = await fixture();
+  try {
+    h.setDesktopAgentTurnActive(false);
+    setRunning(false);
+    h.queueDesktopAttentionSignal({
+      key: 'group:789', kind: 'group', id: '789', reason: 'groupActivity',
+      sender: '路人', senderId: '333', messageId: '8002', seq: null,
+    });
+    // Simulate a turn starting mid-flight while ensureDesktopAgentSession() awaits sessions.list
+    const origList = h.api.sessions.list;
+    let injected = false;
+    h.api.sessions.list = async (...args) => {
+      if (!injected) {
+        injected = true;
+        setRunning(true);
+        await deliverFrame(h, { type: 'session/event', sessionId, event: { type: 'turn/start' } });
+      }
+      return origList(...args);
+    };
+    await h.flushAttentionNow();
+    assert.equal(injected, true, 'turn/start injection hook must have fired during preparation');
+    assert.equal(h.calls.prompts.length, 0, 'passive P3 must never be steered into a newly started turn');
+    assert.deepEqual(Array.from(h.attentionSnapshot().queue, (q) => q.key), ['group:789']);
+
+    setRunning(false);
+    await deliverFrame(h, turnEnd(sessionId, 'completed'));
+    assert.equal(clock.has(5_000), true);
+    clock.run(5_000);
+    await h.flushAttentionNow();
+    assert.equal(h.calls.prompts.length, 1);
+    assert.equal(h.calls.prompts[0].mode, 'queue');
+    assert.match(h.calls.prompts[0].content[0].text, /group:789.*冷群新未读/);
+  } finally { await h.close(); }
+});
+
+test('explicit agent_rest demotes queued passive P2 back to hotGroupPending without stalling group timer', async () => {
+  const { h } = await fixture();
+  try {
+    h.markConversationActiveAfterSend('group:456', Date.now());
+    h.queueDesktopAttentionSignal({
+      key: 'group:456', kind: 'group', id: '456', reason: 'groupFollowup',
+      sender: '群友', senderId: '222', messageId: '7100', seq: null,
+    });
+    assert.equal(h.attentionSnapshot().queue.length, 1);
+    h.setDesktopAgentTurnActive(false);
+    h.enterDesktopAgentRest();
+    const snap = h.attentionSnapshot();
+    assert.equal(snap.lifecycle, 'resting');
+    assert.equal(snap.queue.length, 0, 'passive P2 should not stay stranded in desktopAttentionQueue during rest');
+    assert.ok(snap.hotGroupPendingKeys.includes('group:456'), 'demoted P2 should return to hotGroupPending');
+    assert.equal(snap.groupAttentionScheduled, true, 'group attention timer must remain active');
+  } finally { await h.close(); }
+});
+
+test('runGroupWakeDecisionGate restores all unfinished hot/cold candidates on turn/start or error', async () => {
+  const clock = fakeTimers();
+  const h = await bridgeHarness({
+    config: {
+      decision: {
+        enabled: true,
+        modules: { groupWake: { enabled: true, dryRun: false } },
+      },
+    },
+    globals: { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout },
+  });
+  const sessionId = await h.ensureDesktopAgentSession();
+  let running = false;
+  h.api.sessions.list = async () => ({ result: { ok: true, value: { items: [{ sessionId, running, blank: false }] } } });
+  try {
+    // Part A: Hot group gate interrupted mid-flight by turn/start (which also bumps lifecycle epoch from resting)
+    h.enterDesktopAgentRest();
+    h.setDesktopAgentTurnActive(false);
+    const now = Date.now();
+    h.markConversationActiveAfterSend('group:456', now);
+    h.markConversationActiveAfterSend('group:789', now);
+    const hotCandidates = [
+      { key: 'group:456', kind: 'group', id: '456', firstAt: now, lastAt: now, dueAt: now, count: 1, sender: 'A', senderId: '101', messageId: 'm1' },
+      { key: 'group:789', kind: 'group', id: '789', firstAt: now, lastAt: now, dueAt: now, count: 2, sender: 'B', senderId: '102', messageId: 'm2' },
+    ];
+    let evalCalls = 0;
+    h.decisionService.evaluateGroupWake = async () => {
+      evalCalls += 1;
+      running = true;
+      await deliverFrame(h, { type: 'session/event', sessionId, event: { type: 'turn/start' } });
+      return { evaluated: true, shouldSuppress: false, shouldDefer: false };
+    };
+    await h.runGroupWakeDecisionGate('hot', hotCandidates);
+    assert.equal(evalCalls, 1, 'gate should break after first mid-flight abort');
+    assert.equal(h.calls.prompts.length, 0);
+    assert.deepEqual(
+      Array.from(h.attentionSnapshot().hotGroupPendingKeys).sort(),
+      ['group:456', 'group:789'],
+      'both evaluated-but-aborted and remaining hot candidates must be restored even across epoch bump',
+    );
+
+    // Part B: Cold group gate throws error -> all candidates restore coldPendingSince & prevTriggeredAt
+    running = false;
+    h.enterDesktopAgentRest();
+    h.setDesktopAgentTurnActive(false);
+    const st1 = h.getSocialV2State('group:1001');
+    st1.unreadMessageCount = 3;
+    st1.coldPendingSince = now - 70_000;
+    st1.coldLastTriggeredAt = 12345;
+    st1.coldLastMessage = { messageId: 'c1', senderId: '201', sender: 'C1', count: 3, lastAt: now - 10_000 };
+    const st2 = h.getSocialV2State('group:1002');
+    st2.unreadMessageCount = 2;
+    st2.coldPendingSince = now - 65_000;
+    st2.coldLastTriggeredAt = 23456;
+    st2.coldLastMessage = { messageId: 'c2', senderId: '202', sender: 'C2', count: 2, lastAt: now - 5_000 };
+    h.decisionService.evaluateGroupWake = async () => { throw new Error('decision backend exploded'); };
+    await assert.rejects(() => h.runGroupWakeDecisionGate('cold', [['group:1001', st1], ['group:1002', st2]]), /exploded/);
+    assert.equal(st1.coldPendingSince, now - 70_000);
+    assert.equal(st1.coldLastTriggeredAt, 12345);
+    assert.equal(st1.coldLastMessage?.messageId, 'c1');
+    assert.equal(st2.coldPendingSince, now - 65_000);
+    assert.equal(st2.coldLastTriggeredAt, 23456);
+    assert.equal(st2.coldLastMessage?.messageId, 'c2');
+  } finally { await h.close(); }
+});
+
+test('attention queue evicts P3/P2 before P1, protects private/friendRequest, and backfills overflowed stage=0 P1', async () => {
+  const { h, setRunning } = await fixture();
+  try {
+    // Part A: Mixed queue at capacity 50 -> incoming P1 evicts P3, and passive P2/P3 cannot evict P1
+    h.queueDesktopAttentionSignal({
+      key: 'private:1000', kind: 'private', id: '1000', reason: 'private',
+      sender: '好友', senderId: '1000', messageId: 'p1', seq: 1,
+    });
+    h.queueDesktopAttentionSignal({
+      key: 'private:2000', kind: 'private', id: '2000', reason: 'friendRequest',
+      sender: '新人', senderId: '2000', messageId: null, seq: null,
+    });
+    for (let i = 1; i <= 47; i++) {
+      h.queueDesktopAttentionSignal({
+        key: `group:${3000 + i}`, kind: 'group', id: String(3000 + i), reason: 'atMention',
+        sender: '群友', senderId: '999', messageId: String(1000 + i), seq: 1,
+      });
+    }
+    h.queueDesktopAttentionSignal({
+      key: 'group:9999', kind: 'group', id: '9999', reason: 'groupActivity',
+      sender: '冷群', senderId: '888', messageId: '9999', seq: null,
+    });
+    assert.equal(h.attentionSnapshot().queue.length, 50);
+
+    // 51st signal (group P1) must evict group:9999 (P3), preserving all 49 P1s
+    h.queueDesktopAttentionSignal({
+      key: 'group:4001', kind: 'group', id: '4001', reason: 'atMention',
+      sender: '群友', senderId: '999', messageId: '4001', seq: 1,
+    });
+    let keys = new Set(h.attentionSnapshot().queue.map((q) => q.reason === 'friendRequest' ? `friendRequest:${q.id}` : q.key));
+    assert.equal(keys.size, 50);
+    assert.equal(keys.has('group:9999'), false, 'lowest-priority cold group P3 should be evicted first');
+    assert.equal(keys.has('private:1000'), true);
+    assert.equal(keys.has('friendRequest:2000'), true);
+    assert.equal(keys.has('group:4001'), true);
+
+    // Now all 50 slots hold P1; an incoming P2 or P3 must NOT evict any P1
+    h.queueDesktopAttentionSignal({
+      key: 'group:8888', kind: 'group', id: '8888', reason: 'groupFollowup',
+      sender: '热群', senderId: '777', messageId: '8888', seq: null,
+    });
+    keys = new Set(h.attentionSnapshot().queue.map((q) => q.reason === 'friendRequest' ? `friendRequest:${q.id}` : q.key));
+    assert.equal(keys.has('group:8888'), false, 'passive P2 must never evict a queued P1');
+    assert.equal(keys.has('private:1000'), true);
+    assert.equal(keys.has('friendRequest:2000'), true);
+  } finally { await h.close(); }
+
+  // Part B: Real incoming 55 P1 sources overflow queue (cap 50), then backfill from stage=0 on drain
+  const { h: h2, setRunning: setRunning2 } = await fixture();
+  try {
+    h2.setDesktopAgentTurnActive(false);
+    setRunning2(false);
+    h2.bot.account = '42';
+    h2.bot.health = { connected: true, accountOnline: true, reader: 'ready' };
+    h2.bot.emit('open');
+
+    const expectedKeys = new Set();
+    for (let i = 1; i <= 55; i++) {
+      const gid = 5000 + i;
+      expectedKeys.add(`group:${gid}`);
+      await h2.handleIncomingForTest('group', gid, {
+        self_id: '42', group_id: gid, user_id: 222, message_id: String(50000 + i),
+        sender: { user_id: 222, nickname: '群友' },
+        message: [{ type: 'at', data: { qq: '42' } }, { type: 'text', data: { text: `hi ${i}` } }],
+      });
+    }
+    assert.equal(h2.attentionSnapshot().queue.length, 50);
+    assert.equal(h2.attentionSnapshot().p1Overflowed, true);
+
+    const deliveredKeys = new Set();
+    for (let round = 0; round < 5 && h2.attentionSnapshot().queue.length > 0; round++) {
+      h2.setDesktopAgentTurnActive(false);
+      setRunning2(false);
+      const before = h2.calls.prompts.length;
+      await h2.flushAttentionNow();
+      for (const prompt of h2.calls.prompts.slice(before)) {
+        const text = prompt.content[0].text;
+        for (const m of text.matchAll(/group:(\d+)/g)) deliveredKeys.add(`group:${m[1]}`);
+      }
+    }
+    assert.equal(deliveredKeys.size, 55, 'all 55 P1 sources must eventually be delivered via stage=0 backfill');
+    for (const k of expectedKeys) assert.ok(deliveredKeys.has(k), `missing overflowed P1 source ${k}`);
+    assert.equal(h2.attentionSnapshot().p1Overflowed, false);
+  } finally { await h2.close(); }
+});
+
+test('batch send fails fast on timeout/error, returns per-item results with messageIds, and preserves sendChain', async () => {
+  let msgSeq = 9100;
+  let behavior = 'ok';
+  const h = await bridgeHarness({
+    config: { socialV2: { send: { delayPerCharMs: 0 } } },
+    onebot: {
+      request: async (action) => {
+        if (action !== 'send_group_msg') return undefined;
+        msgSeq += 1;
+        if (behavior === 'timeout-on-second' && msgSeq === 9105) {
+          throw new Error('QQ 请求超时，操作结果未知');
+        }
+        if (behavior === 'fail-on-second' && msgSeq === 9107) {
+          return { status: 'failed', retcode: 100, wording: '发送被风控拒绝' };
+        }
+        return { status: 'ok', retcode: 0, data: { message_id: String(msgSeq) } };
+      },
+    },
+  });
+  const server = h.startConsoleServer();
+  if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const sessionId = await h.ensureDesktopAgentSession();
+    const state = JSON.parse(fs.readFileSync(`${h.temp}/state/desktop-agent.json`, 'utf8'));
+    const headers = {
+      'content-type': 'application/json',
+      'x-console-token': 'fixture-console-token',
+      'x-agent-token': state.agentToken,
+      'x-agent-session-id': sessionId,
+      'x-agent-call': '1',
+    };
+
+    // 1. All succeed -> returns per-item results + messageIds
+    const okRes = await fetch(`${base}/api/socialV2/send-message`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ key: 'group:456', messages: ['一', '二', '三'] }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.equal(okBody.sent, 3);
+    assert.deepEqual(okBody.messageIds, ['9101', '9102', '9103']);
+    assert.deepEqual(okBody.results, [
+      { index: 0, status: 'sent', messageId: '9101' },
+      { index: 1, status: 'sent', messageId: '9102' },
+      { index: 2, status: 'sent', messageId: '9103' },
+    ]);
+
+    // 2. Timeout on 2nd bubble -> fail fast, 3rd bubble skipped (not sent to QQ), 2nd marked unknown
+    behavior = 'timeout-on-second';
+    const beforeTimeoutCalls = h.calls.onebot.filter((c) => c.action === 'send_group_msg').length;
+    const timeoutRes = await fetch(`${base}/api/socialV2/send-message`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ key: 'group:456', messages: ['甲', '乙', '丙'] }),
+    });
+    assert.equal(timeoutRes.status, 500);
+    const timeoutBody = await timeoutRes.json();
+    const afterTimeoutCalls = h.calls.onebot.filter((c) => c.action === 'send_group_msg').length;
+    assert.equal(afterTimeoutCalls - beforeTimeoutCalls, 2, 'must stop immediately after ambiguous 2nd bubble');
+    assert.equal(timeoutBody.sent, 1);
+    assert.equal(timeoutBody.unknown, 1);
+    assert.equal(timeoutBody.failed, 0);
+    assert.equal(timeoutBody.skipped, 1);
+    assert.equal(timeoutBody.results.length, 3);
+    assert.deepEqual(timeoutBody.results[0], { index: 0, status: 'sent', messageId: '9104' });
+    assert.equal(timeoutBody.results[1].status, 'unknown');
+    assert.match(timeoutBody.results[1].error, /超时/);
+    assert.deepEqual(timeoutBody.results[2], { index: 2, status: 'skipped' });
+
+    // 3. Definite failure on 2nd bubble in send-burst -> fail fast, 2nd marked failed, 3rd skipped
+    behavior = 'fail-on-second';
+    const beforeFailCalls = h.calls.onebot.filter((c) => c.action === 'send_group_msg').length;
+    const failRes = await fetch(`${base}/api/socialV2/send-burst`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ key: 'group:456', messages: ['A', 'B', 'C'] }),
+    });
+    assert.equal(failRes.status, 500);
+    const failBody = await failRes.json();
+    const afterFailCalls = h.calls.onebot.filter((c) => c.action === 'send_group_msg').length;
+    assert.equal(afterFailCalls - beforeFailCalls, 2, 'must stop immediately after failed 2nd bubble');
+    assert.equal(failBody.sent, 1);
+    assert.equal(failBody.failed, 1);
+    assert.equal(failBody.unknown, 0);
+    assert.equal(failBody.skipped, 1);
+    assert.deepEqual(failBody.results[0], { index: 0, status: 'sent', messageId: '9106' });
+    assert.equal(failBody.results[1].status, 'failed');
+    assert.deepEqual(failBody.results[2], { index: 2, status: 'skipped' });
+
+    // 4. Subsequent send still works (sendChain stayed resolved)
+    behavior = 'ok';
+    const recoveryRes = await fetch(`${base}/api/socialV2/send-message`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ key: 'group:456', messages: '恢复发送' }),
+    });
+    assert.equal(recoveryRes.status, 200);
+    const recoveryBody = await recoveryRes.json();
+    assert.equal(recoveryBody.sent, 1);
+    assert.deepEqual(recoveryBody.messageIds, ['9108']);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+  }
+});

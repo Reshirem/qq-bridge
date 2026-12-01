@@ -174,15 +174,48 @@ async function agentApi(path, init = {}) {
   let body = null;
   try { body = await res.json(); } catch { body = null; }
   if (!res.ok) {
-    throw new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
+    const err = new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
+    err.status = res.status;
+    err.body = body;
+    throw err;
   }
   // 桥接的部分端点会用 200 + {ok:false,error} 表达业务失败（例如发送被审计拦截）。
   // 不检查 body.ok 会把「被拦截」当成「发送成功」上报给模型 —— 模型据此认为消息已发出，
   // 于是不再重试也不告诉用户，是典型的静默错误。
   if (body && typeof body === 'object' && body.ok === false) {
-    throw new Error(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）'));
+    const err = new Error(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）'));
+    err.status = res.status;
+    err.body = body;
+    throw err;
   }
   return body;
+}
+
+function formatSendErrorText(prefix, error) {
+  const body = error?.body;
+  const results = Array.isArray(body?.results) ? body.results : null;
+  if (!results || results.length === 0) {
+    return `${prefix}：${error?.message ?? error}`;
+  }
+  const sentCount = Number(body?.sent) || results.filter((r) => r?.status === 'sent').length;
+  const failedCount = Number(body?.failed) || results.filter((r) => r?.status === 'failed').length;
+  const unknownCount = Number(body?.unknown) || results.filter((r) => r?.status === 'unknown').length;
+  const skippedCount = Number(body?.skipped) || results.filter((r) => r?.status === 'skipped').length;
+  const hints = [];
+  if (sentCount > 0) hints.push('status="sent" 的条目已发出，请勿重复发送');
+  if (unknownCount > 0) hints.push('status="unknown" 的条目投递结果未知，请先调用 qq_get_conversation_history 核对是否已发出，切勿盲目整组重发');
+  if (skippedCount > 0) hints.push('status="skipped" 的条目因前序异常已中止未发，核对后仅按需补发未发条目');
+  const summary = {
+    error: error?.message ?? String(error),
+    ...(body?.key ? { key: body.key } : {}),
+    sent: sentCount,
+    failed: failedCount,
+    unknown: unknownCount,
+    skipped: skippedCount,
+    results,
+  };
+  const hintText = hints.length ? `\n处理建议：${hints.join('；')}。` : '';
+  return `${prefix}：${serializeModelData(summary)}${hintText}`;
 }
 
 /**
@@ -300,7 +333,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: formatSendErrorText('发送失败', error) }], isError: true };
     }
   }
 );
@@ -322,7 +355,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: formatSendErrorText('发送失败', error) }], isError: true };
     }
   }
 );
@@ -344,7 +377,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: formatSendErrorText('发送失败', error) }], isError: true };
     }
   }
 );
@@ -488,7 +521,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `分条发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: formatSendErrorText('分条发送失败', error) }], isError: true };
     }
   }
 );
@@ -535,7 +568,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: formatSendErrorText('发送失败', error) }], isError: true };
     }
   }
 );

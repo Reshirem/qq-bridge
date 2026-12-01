@@ -55,6 +55,66 @@ export function isDirectWakeReason(reason) {
   return base !== 'groupFollowup' && base !== 'groupActivity';
 }
 
+/**
+ * Attention queue priority tier (lower number = higher priority):
+ * 0: Protected P1 (private message, friendRequest, groupInvite)
+ * 1: Direct group P1 (atMention, reply, roleCardName, keyword, poke, etc.)
+ * 2: Passive hot-group follow-up (groupFollowup)
+ * 3: Passive cold-group activity (groupActivity)
+ */
+export function attentionPriorityTier(reason) {
+  const base = wakeReasonBase(String(reason ?? '').replace(/^未处理提醒（再次提醒）：/, ''));
+  if (base === 'groupActivity') return 3;
+  if (base === 'groupFollowup') return 2;
+  if (base === 'private' || base === 'friendRequest' || base === 'groupInvite') return 0;
+  return 1;
+}
+
+/**
+ * Split a queued attention batch for an active turn: only direct P1 signals
+ * may steer a running turn; passive P2/P3 signals must stay deferred until
+ * the turn finishes.
+ */
+export function splitAttentionBatchForActiveTurn(batch) {
+  const direct = [];
+  const passive = [];
+  for (const entry of Array.isArray(batch) ? batch : []) {
+    const item = Array.isArray(entry) ? entry[1] : null;
+    if (isDirectWakeReason(item?.reason)) direct.push(entry);
+    else passive.push(entry);
+  }
+  return { direct, passive };
+}
+
+/**
+ * Pick an entry key to evict when an attention map reaches maxSources.
+ * Evicts strictly lowest priority first (P3 -> P2 -> group P1 -> private/request P1),
+ * never allowing lower-priority passive cues to evict higher-priority signals,
+ * and preserving protectedP1Quota slots for private/friendRequest/groupInvite items.
+ * Returns null if the incoming item should not evict any existing entry.
+ */
+export function selectAttentionEvictionKey(queueEntries, incomingReason, { maxSources = 50, protectedP1Quota = 15 } = {}) {
+  const entries = [...queueEntries];
+  if (entries.length < maxSources) return null;
+  const inTier = attentionPriorityTier(incomingReason);
+  const buckets = [[], [], [], []];
+  for (const entry of entries) {
+    const [key, item] = entry;
+    buckets[attentionPriorityTier(item?.reason)].push([key, item]);
+  }
+  // Never evict an entry of strictly higher priority for passive P2/P3 cues.
+  if (buckets[3].length > 0) return buckets[3][0][0];
+  if (buckets[2].length > 0) return inTier <= 2 ? buckets[2][0][0] : null;
+  if (inTier >= 2) return null;
+  if (buckets[1].length > 0) return buckets[1][0][0];
+  // Only tier-0 (private / friendRequest / groupInvite) entries remain.
+  if (inTier === 1 && buckets[0].length <= protectedP1Quota) return null;
+  // Prefer evicting a seq-backed private message (recoverable from stage=0)
+  // over in-memory-only friendRequest/groupInvite notifications.
+  const recoverable = buckets[0].find(([, item]) => Number.isSafeInteger(item?.seq) && item.seq > 0);
+  return (recoverable ?? buckets[0][0])[0];
+}
+
 /** Whether this is the first-session prompt, optionally carrying its direct trigger. */
 export function isBootstrapWakeReason(reason) {
   const value = String(reason ?? '');

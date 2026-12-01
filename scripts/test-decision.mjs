@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import {
   DECISION_PROVIDERS,
   callSystemOne,
@@ -32,6 +32,16 @@ function cleanupDir(dir) {
   }
   fs.rmSync(resolved, { recursive: true, force: true });
 }
+
+// Isolate DSH_HOME so offline tests never read host ~/.dsh/.credentials.yaml.
+const isolatedDshHome = makeTempDir();
+const prevDshHome = process.env.DSH_HOME;
+process.env.DSH_HOME = isolatedDshHome;
+after(() => {
+  if (prevDshHome === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = prevDshHome;
+  cleanupDir(isolatedDshHome);
+});
 
 function httpJson(port, method, route, headers = {}, bodyObj) {
   return new Promise((resolve, reject) => {
@@ -851,35 +861,39 @@ test('bridge /api/decision/* routes reject agent callers with 403 and never expo
 });
 
 test('resolveDecisionApiKey falls back to OPENCODE_GO_API_KEY and testConnection supports draftKey & clearApiKey', async () => {
-  // 1. opencode-go falls back from default OPENCODE_API_KEY to OPENCODE_GO_API_KEY in DSH credentials.
-  const goResolved = resolveDecisionApiKey(
-    { provider: 'opencode-go', apiKeyEnv: 'OPENCODE_API_KEY' },
-    {
-      defaultEnv: 'OPENCODE_API_KEY',
-      readDsh: (name) => (name === 'OPENCODE_GO_API_KEY' ? 'oc_go_fixture' : ''),
-    },
-  );
-  assert.equal(goResolved.key, 'oc_go_fixture');
-  assert.equal(goResolved.source, 'dsh-credentials');
-  assert.equal(goResolved.matchedEnv, 'OPENCODE_GO_API_KEY');
-
-  // 2. Explicit unrelated custom env name does NOT silently fall back to OPENCODE_GO_API_KEY.
-  const customUnmatched = resolveDecisionApiKey(
-    { provider: 'opencode-go', apiKeyEnv: 'CUSTOM_OTHER_KEY' },
-    {
-      defaultEnv: 'OPENCODE_API_KEY',
-      readDsh: (name) => (name === 'OPENCODE_GO_API_KEY' ? 'oc_go_fixture' : ''),
-    },
-  );
-  assert.equal(customUnmatched.key, '');
-  assert.equal(customUnmatched.source, 'none');
-
-  // 3. testConnection uses unsaved draftKey without persisting it, respects clearApiKey, and reports matchedEnv.
   const dir = makeTempDir();
   const prevPrimary = process.env.OPENCODE_API_KEY;
   const prevGo = process.env.OPENCODE_GO_API_KEY;
+  const prevConsole = process.env.OPENCODE_CONSOLE_API_KEY;
   try {
     delete process.env.OPENCODE_API_KEY;
+    delete process.env.OPENCODE_GO_API_KEY;
+    delete process.env.OPENCODE_CONSOLE_API_KEY;
+
+    // 1. opencode-go falls back from default OPENCODE_API_KEY to OPENCODE_GO_API_KEY in DSH credentials.
+    const goResolved = resolveDecisionApiKey(
+      { provider: 'opencode-go', apiKeyEnv: 'OPENCODE_API_KEY' },
+      {
+        defaultEnv: 'OPENCODE_API_KEY',
+        readDsh: (name) => (name === 'OPENCODE_GO_API_KEY' ? 'oc_go_fixture' : ''),
+      },
+    );
+    assert.equal(goResolved.key, 'oc_go_fixture');
+    assert.equal(goResolved.source, 'dsh-credentials');
+    assert.equal(goResolved.matchedEnv, 'OPENCODE_GO_API_KEY');
+
+    // 2. Explicit unrelated custom env name does NOT silently fall back to OPENCODE_GO_API_KEY.
+    const customUnmatched = resolveDecisionApiKey(
+      { provider: 'opencode-go', apiKeyEnv: 'CUSTOM_OTHER_KEY' },
+      {
+        defaultEnv: 'OPENCODE_API_KEY',
+        readDsh: (name) => (name === 'OPENCODE_GO_API_KEY' ? 'oc_go_fixture' : ''),
+      },
+    );
+    assert.equal(customUnmatched.key, '');
+    assert.equal(customUnmatched.source, 'none');
+
+    // 3. testConnection uses unsaved draftKey without persisting it, respects clearApiKey, and reports matchedEnv.
     process.env.OPENCODE_GO_API_KEY = 'env_go_fixture';
 
     let cfg = normalizeDecisionConfig({
@@ -928,6 +942,8 @@ test('resolveDecisionApiKey falls back to OPENCODE_GO_API_KEY and testConnection
     else process.env.OPENCODE_API_KEY = prevPrimary;
     if (prevGo === undefined) delete process.env.OPENCODE_GO_API_KEY;
     else process.env.OPENCODE_GO_API_KEY = prevGo;
+    if (prevConsole === undefined) delete process.env.OPENCODE_CONSOLE_API_KEY;
+    else process.env.OPENCODE_CONSOLE_API_KEY = prevConsole;
     cleanupDir(dir);
   }
 });

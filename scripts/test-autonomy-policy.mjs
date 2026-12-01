@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
-import { classifyIncomingWake, isBootstrapWakeReason, isDirectWakeReason, shouldAttachWakeSnapshot, wakeReasonBase, isPokeToSelf, reminderEnabled } from '../src/autonomy-policy.js';
+import {
+  attentionPriorityTier,
+  classifyIncomingWake,
+  isBootstrapWakeReason,
+  isDirectWakeReason,
+  isPokeToSelf,
+  reminderEnabled,
+  selectAttentionEvictionKey,
+  shouldAttachWakeSnapshot,
+  splitAttentionBatchForActiveTurn,
+  wakeReasonBase,
+} from '../src/autonomy-policy.js';
 import { qqChannelConfig } from '../src/qq-channel-config.js';
 
 const selfId = '999';
@@ -97,5 +108,53 @@ assert.equal(isDirectWakeReason('friendRequest'), true);
 assert.equal(isDirectWakeReason('groupInvite'), true);
 assert.equal(isDirectWakeReason('groupFollowup'), false);
 assert.equal(isDirectWakeReason('groupActivity'), false);
+
+// Priority tiers and active-turn splitting
+assert.equal(attentionPriorityTier('private'), 0);
+assert.equal(attentionPriorityTier('friendRequest'), 0);
+assert.equal(attentionPriorityTier('groupInvite'), 0);
+assert.equal(attentionPriorityTier('atMention'), 1);
+assert.equal(attentionPriorityTier('未处理提醒（再次提醒）：atMention'), 1);
+assert.equal(attentionPriorityTier('groupFollowup'), 2);
+assert.equal(attentionPriorityTier('groupActivity'), 3);
+
+const split = splitAttentionBatchForActiveTurn([
+  ['group:1', { reason: 'atMention' }],
+  ['group:2', { reason: 'groupFollowup' }],
+  ['group:3', { reason: 'groupActivity' }],
+  ['private:4', { reason: 'private' }],
+]);
+assert.deepEqual(split.direct.map(([k]) => k), ['group:1', 'private:4']);
+assert.deepEqual(split.passive.map(([k]) => k), ['group:2', 'group:3']);
+
+// Priority-based eviction: P3 -> P2 -> group P1 -> private/request P1
+const mixedEntries = [
+  ['private:1', { reason: 'private', seq: 1 }],
+  ['group:2', { reason: 'atMention', seq: 1 }],
+  ['group:3', { reason: 'groupFollowup', seq: null }],
+  ['group:4', { reason: 'groupActivity', seq: null }],
+];
+assert.equal(selectAttentionEvictionKey(mixedEntries, 'atMention', { maxSources: 4, protectedP1Quota: 2 }), 'group:4');
+assert.equal(selectAttentionEvictionKey(mixedEntries.slice(0, 3), 'atMention', { maxSources: 3, protectedP1Quota: 2 }), 'group:3');
+// Cold group cannot evict hot group or P1
+assert.equal(selectAttentionEvictionKey(mixedEntries.slice(0, 3), 'groupActivity', { maxSources: 3, protectedP1Quota: 2 }), null);
+// Passive P2/P3 can never evict P1
+const allP1Entries = [
+  ['friendRequest:10', { reason: 'friendRequest', seq: null }],
+  ['private:11', { reason: 'private', seq: 2 }],
+  ['group:12', { reason: 'atMention', seq: 3 }],
+];
+assert.equal(selectAttentionEvictionKey(allP1Entries, 'groupFollowup', { maxSources: 3, protectedP1Quota: 2 }), null);
+assert.equal(selectAttentionEvictionKey(allP1Entries, 'groupActivity', { maxSources: 3, protectedP1Quota: 2 }), null);
+// Incoming group P1 evicts oldest group P1 while preserving private/friendRequest
+assert.equal(selectAttentionEvictionKey(allP1Entries, 'reply', { maxSources: 3, protectedP1Quota: 2 }), 'group:12');
+// Only tier-0 left within protected quota: incoming group P1 does not evict tier-0
+const onlyTier0 = [
+  ['friendRequest:10', { reason: 'friendRequest', seq: null }],
+  ['private:11', { reason: 'private', seq: 2 }],
+];
+assert.equal(selectAttentionEvictionKey(onlyTier0, 'atMention', { maxSources: 2, protectedP1Quota: 2 }), null);
+// Incoming tier-0 evicts seq-backed private (recoverable from stage=0) before friendRequest
+assert.equal(selectAttentionEvictionKey(onlyTier0, 'groupInvite', { maxSources: 2, protectedP1Quota: 2 }), 'private:11');
 
 console.log('Autonomous wake policy checks passed.');

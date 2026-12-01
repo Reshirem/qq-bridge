@@ -45,7 +45,7 @@ const QQ_HISTORY_TEXT_MAX_CHARS = 1000;
 const QQ_HISTORY_TAIL_MAX_CHARS = 200;
 const QQ_MESSAGE_DETAIL_MAX_CHARS = 4000;
 const BRIDGE_STARTED_AT = new Date().toISOString();
-import { classifyIncomingWake, isDirectWakeReason, isPokeToSelf, reminderEnabled } from './autonomy-policy.js';
+import { attentionPriorityTier, classifyIncomingWake, isDirectWakeReason, isPokeToSelf, reminderEnabled, selectAttentionEvictionKey, splitAttentionBatchForActiveTurn } from './autonomy-policy.js';
 import { appendAudit, cancelTask, createTask, listTasks, normalizeModelId, normalizeVariant, queueSummary, readResult, readTask, readWorkerLock, renderTaskPrompt } from './dev-tasks.js';
 import { DEFAULT_DEV_MODEL, listOpencodeModels, parseModelSpec, resolveOpencodeCli } from './dev-models.js';
 import { findQQMessageReference, parseQQMessageReference } from './qq-message-reference.js';
@@ -2103,6 +2103,8 @@ async function main() {
   const DESKTOP_ATTENTION_ACTIVE_COOLDOWN_MS = 30_000;
   const DESKTOP_ATTENTION_POST_REST_SETTLE_MS = 5000;
   const DESKTOP_ATTENTION_MAX_SOURCES = 50;
+  const DESKTOP_ATTENTION_PROTECTED_P1_QUOTA = 15;
+  let desktopAttentionP1Overflowed = false;
   const DESKTOP_ATTENTION_REMINDER_CHECK_MS = 5000;
   const DESKTOP_AGENT_START_VERIFY_MS = 3_000;
   const NATIVE_REMINDER_TTL_MS = 6 * 60 * 60 * 1000;
@@ -5962,17 +5964,26 @@ async function main() {
           }
           try {
             const delays = computeGapsV2(messages, sendCfg);
-            const sentMessages = await sendMessagesV2(key, messages, delays);
+            const { sent: sentMessages, results, messageIds } = await sendMessagesV2(key, messages, delays);
             recordSentMessagesV2(key, sentMessages);
             log(`[autonomous] 工具分条发送 ${key}: 成功 ${sentMessages.length}/${messages.length} 条`);
             appendActivity(`${key} [autonomous] 工具分条发送：成功 ${sentMessages.length}/${messages.length} 条`);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length });
+            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, messageIds, results });
           } catch (error) {
             if (error?.sent?.length) {
               recordSentMessagesV2(key, error.sent);
               log(`[autonomous] 工具分条发送部分成功 ${error.sent.length}/${messages.length} 条，已记录已发消息`);
             }
-            sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+            sendJson({
+              ok: false,
+              error: error?.message ?? String(error),
+              key,
+              sent: error?.sent?.length ?? 0,
+              failed: error?.failedCount ?? 0,
+              unknown: error?.unknownCount ?? 0,
+              skipped: error?.skippedCount ?? 0,
+              results: Array.isArray(error?.results) ? error.results : [],
+            }, 500);
           }
           return;
         }
@@ -6078,17 +6089,26 @@ async function main() {
             quotes.push({ messageIndex: i + 1, quoted: resolved.info });
           }
           try {
-            const sentMessages = await sendMessagesV2(key, messages, delays, actualReplyToMessageIds, atUserId);
+            const { sent: sentMessages, results, messageIds } = await sendMessagesV2(key, messages, delays, actualReplyToMessageIds, atUserId);
             recordSentMessagesV2(key, sentMessages);
             log(`[autonomous] 工具统一发送 ${key}: 成功 ${sentMessages.length}/${messages.length} 条`);
             appendActivity(`${key} [autonomous] 工具统一发送：成功 ${sentMessages.length}/${messages.length} 条`);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, delays, quoted: quotes[0]?.quoted ?? null, quotes });
+            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, delays, quoted: quotes[0]?.quoted ?? null, quotes, messageIds, results });
           } catch (error) {
             if (error?.sent?.length) {
               recordSentMessagesV2(key, error.sent);
               log(`[autonomous] 工具统一发送部分成功 ${error.sent.length}/${messages.length} 条，已记录已发消息`);
             }
-            sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+            sendJson({
+              ok: false,
+              error: error?.message ?? String(error),
+              key,
+              sent: error?.sent?.length ?? 0,
+              failed: error?.failedCount ?? 0,
+              unknown: error?.unknownCount ?? 0,
+              skipped: error?.skippedCount ?? 0,
+              results: Array.isArray(error?.results) ? error.results : [],
+            }, 500);
           }
           return;
         }
@@ -7394,17 +7414,26 @@ async function main() {
           }
           if (containsKnownSecret(message, knownRuntimeSecrets())) { sendJson({ ok: false, error: '消息包含内部令牌或私钥，已阻止发送' }, 403); return; }
           try {
-            const sentMessages = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId);
+            const { sent: sentMessages, results } = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId);
             recordSentMessagesV2(key, sentMessages);
             log(`[send] ${url.pathname} ${key}: 成功 ${sentMessages.length}/1 条`);
             appendActivity(`${key} [send] 成功 ${sentMessages.length}/1 条：${message.slice(0, 80)}`);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: sentMessages.length ? 0 : 1, quoted: quotedInfo });
+            sendJson({ ok: true, key, sent: sentMessages.length, failed: sentMessages.length ? 0 : 1, quoted: quotedInfo, messageId: results[0]?.messageId ?? null, results });
           } catch (error) {
             if (error?.sent?.length) {
               recordSentMessagesV2(key, error.sent);
               log(`[send] ${url.pathname} ${key} 部分成功 ${error.sent.length}/1 条，已记录已发消息`);
             }
-            sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+            sendJson({
+              ok: false,
+              error: error?.message ?? String(error),
+              key,
+              sent: error?.sent?.length ?? 0,
+              failed: error?.failedCount ?? 0,
+              unknown: error?.unknownCount ?? 0,
+              skipped: error?.skippedCount ?? 0,
+              results: Array.isArray(error?.results) ? error.results : [],
+            }, 500);
           }
           return;
         }
@@ -8538,38 +8567,73 @@ async function main() {
     return messages.slice(1).map(message => Math.min(1000, Array.from(message).length * sendCfg.delayPerCharMs));
   }
 
+  function isAmbiguousSendError(error) {
+    const msg = String(error?.message ?? error ?? '');
+    return /超时|结果未知|通道已断开|ECONNRESET|EPIPE|ETIMEDOUT|aborted/i.test(msg);
+  }
+
+  function extractSentMessageId(data) {
+    const raw = data?.message_id ?? data?.messageId ?? null;
+    if (raw === null || raw === undefined) return null;
+    const text = String(raw).trim();
+    return text || null;
+  }
+
   function sendMessagesV2(key, messages, delays, replyToMessageIds, atUserId = null) {
     const assertSendAllowed = captureSendGuard(key);
     const [kind, id] = key.split(':');
-    const sent = [];
-    const failed = [];
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      const useReply = Array.isArray(replyToMessageIds) ? replyToMessageIds[i] : (i === 0 ? replyToMessageIds : null);
-      const useAt = i === 0 ? atUserId : null;
-      sendChain = sendChain
-        .then(async () => {
+    const run = sendChain.then(async () => {
+      const sent = [];
+      const results = [];
+      let firstFailure = null;
+      for (let i = 0; i < messages.length; i++) {
+        if (i > 0 && delays[i - 1] > 0) await sleep(delays[i - 1]);
+        const msg = messages[i];
+        const useReply = Array.isArray(replyToMessageIds) ? replyToMessageIds[i] : (i === 0 ? replyToMessageIds : null);
+        const useAt = i === 0 ? atUserId : null;
+        try {
           assertSendAllowed();
-          await sendQQMessage(kind, id, msg, useReply, useAt);
+          const data = await sendQQMessage(kind, id, msg, useReply, useAt);
+          const messageId = extractSentMessageId(data);
           sent.push(msg);
-        })
-        .catch((error) => {
-          log(`QQ 发送失败 (${key}):`, error?.message ?? error);
-          failed.push(error);
-        });
-      if (delays[i] > 0) {
-        const d = delays[i];
-        sendChain = sendChain.then(() => sleep(d));
+          results.push({ index: i, status: 'sent', ...(messageId ? { messageId } : {}) });
+        } catch (error) {
+          const errMsg = String(error?.message ?? error ?? '未知错误');
+          const status = isAmbiguousSendError(error) ? 'unknown' : 'failed';
+          log(`QQ 发送失败 (${key}, index=${i}, status=${status}):`, errMsg);
+          results.push({ index: i, status, error: errMsg });
+          for (let j = i + 1; j < messages.length; j++) {
+            results.push({ index: j, status: 'skipped' });
+          }
+          firstFailure = { index: i, status, message: errMsg };
+          break;
+        }
       }
-    }
-    return sendChain.then(() => {
-      if (failed.length > 0) {
-        const err = new Error(`QQ 发送失败 ${failed.length}/${messages.length} 条：${failed[0]?.message ?? '未知错误'}`);
+      if (firstFailure) {
+        const unknownCount = results.filter((r) => r.status === 'unknown').length;
+        const failedCount = results.filter((r) => r.status === 'failed').length;
+        const skippedCount = results.filter((r) => r.status === 'skipped').length;
+        const summary = firstFailure.status === 'unknown'
+          ? `QQ 第 ${firstFailure.index + 1}/${messages.length} 条发送结果未知（已成功 ${sent.length} 条，已中止后续 ${skippedCount} 条）：${firstFailure.message}`
+          : `QQ 第 ${firstFailure.index + 1}/${messages.length} 条发送失败（已成功 ${sent.length} 条，已中止后续 ${skippedCount} 条）：${firstFailure.message}`;
+        const err = new Error(summary);
         err.sent = sent.slice();
+        err.results = results;
+        err.sentCount = sent.length;
+        err.failedCount = failedCount;
+        err.unknownCount = unknownCount;
+        err.skippedCount = skippedCount;
         throw err;
       }
-      return sent;
+      return {
+        sent,
+        results,
+        messageIds: results.map((r) => r.messageId ?? null).filter(Boolean),
+      };
     });
+    // Keep the shared sendChain resolved so one failed batch never blocks subsequent sends.
+    sendChain = run.then(() => {}, () => {});
+    return run;
   }
 
   // 入队后如果 QQ 目标或全局会话凭证切换，每条消息临近实际发送时会重新校验。
@@ -8917,10 +8981,66 @@ async function main() {
       st.coldLastMessage = null;
       st.coldLastTriggeredAt = now;
       hotGroupPending.delete(canonical);
+      const queued = desktopAttentionQueue.get(canonical);
+      if (queued && !isDirectWakeReason(queued.reason)) desktopAttentionQueue.delete(canonical);
     } else if (canonical.startsWith('private:')) {
       lastPrivateReplyAt = now;
     }
     scheduleGroupAttentionTimer();
+  }
+
+  function restorePassiveAttentionSignal(item, { now = Date.now(), prevTriggeredAt, prevPendingSince, rawHotEntry, coldMeta } = {}) {
+    if (!item || !cfg.socialV2.enabled || ['sleeping', 'stopped'].includes(desktopAgentLifecycle)) return;
+    if (!reminderEnabled(item.reason, cfg.socialV2.reminders)) return;
+    const key = canonicalV2Key(item.key);
+    if (!key) return;
+    if (item.reason === 'groupFollowup') {
+      if (!isGroupHot(key, now)) return;
+      const candidate = rawHotEntry ?? {
+        key,
+        kind: 'group',
+        id: item.id,
+        firstAt: item.firstAt || now,
+        lastAt: item.lastAt || now,
+        dueAt: now,
+        count: Math.max(1, Number(item.count) || 1),
+        sender: item.sender || '',
+        senderId: item.senderId || '',
+        messageId: item.messageId || null,
+      };
+      const existing = hotGroupPending.get(key);
+      if (existing) {
+        existing.count += candidate.count;
+        existing.firstAt = Math.min(existing.firstAt || now, candidate.firstAt || now);
+        existing.dueAt = Math.min(existing.dueAt || now, candidate.dueAt || now);
+      } else {
+        hotGroupPending.set(key, { ...candidate });
+      }
+      return;
+    }
+    if (item.reason === 'groupActivity') {
+      const st = socialV2.conversations.get(key);
+      if (!st || st.unreadMessageCount <= 0) return;
+      const effectivePrevTriggered = prevTriggeredAt !== undefined ? prevTriggeredAt : item._prevColdTriggeredAt;
+      const effectivePrevPending = prevPendingSince !== undefined ? prevPendingSince : item._prevColdPendingSince;
+      const restoredMeta = coldMeta ?? {
+        messageId: item.messageId || null,
+        senderId: item.senderId || '',
+        sender: item.sender || '',
+        count: Math.max(1, Number(item.count) || st.unreadMessageCount),
+        lastAt: item.lastAt || now,
+      };
+      if (effectivePrevTriggered !== undefined) st.coldLastTriggeredAt = effectivePrevTriggered;
+      if (!st.coldPendingSince) {
+        st.coldPendingSince = effectivePrevPending || item.firstAt || now;
+        st.coldLastMessage = restoredMeta;
+      } else if (st.coldLastMessage && restoredMeta?.count) {
+        st.coldLastMessage = {
+          ...st.coldLastMessage,
+          count: (st.coldLastMessage.count || 0) + restoredMeta.count,
+        };
+      }
+    }
   }
 
   function recordPassiveGroupMessage({ key, id, sender, senderId, messageId }) {
@@ -9158,6 +9278,7 @@ async function main() {
           lastAt: entry.lastAt,
           lastAiReplyAt: st?.lastAiReplyAt || 0,
           rawHotEntry: entry,
+          settled: false,
         });
       }
     } else {
@@ -9184,37 +9305,17 @@ async function main() {
           meta,
           prevTriggeredAt,
           prevPendingSince,
+          settled: false,
         });
       }
     }
 
-    let queuedAny = false;
+    const approved = [];
     try {
       for (const item of prepared) {
-        if (abortedMidflight()) {
-          if (gen === desktopAttentionGeneration && epoch === desktopAgentLifecycleEpoch) {
-            if (mode === 'hot') {
-              if (!hotGroupPending.has(item.key)) hotGroupPending.set(item.key, item.rawHotEntry);
-            } else if (!item.st.coldPendingSince) {
-              item.st.coldLastTriggeredAt = item.prevTriggeredAt;
-              item.st.coldPendingSince = item.prevPendingSince;
-              item.st.coldLastMessage = item.meta;
-            }
-          }
-          continue;
-        }
+        if (abortedMidflight()) break;
         const ctx = await buildGroupWakeContext(item.key, mode, item.unreadCount, item.lastAiReplyAt);
-        if (abortedMidflight()) {
-          if (gen === desktopAttentionGeneration && epoch === desktopAgentLifecycleEpoch) {
-            if (mode === 'hot' && !hotGroupPending.has(item.key)) hotGroupPending.set(item.key, item.rawHotEntry);
-            else if (mode === 'cold' && !item.st.coldPendingSince) {
-              item.st.coldLastTriggeredAt = item.prevTriggeredAt;
-              item.st.coldPendingSince = item.prevPendingSince;
-              item.st.coldLastMessage = item.meta;
-            }
-          }
-          continue;
-        }
+        if (abortedMidflight()) break;
         const evalRes = await decisionService.evaluateGroupWake({
           scopeKey: item.key,
           mode,
@@ -9229,6 +9330,7 @@ async function main() {
 
         const deferToken = `${mode}:${item.key}:${String(item.messageId || item.unreadCount)}`;
         if (evalRes?.shouldSuppress) {
+          item.settled = true;
           decisionService.recordGroupWakeSuppressedOutcome(evalRes);
           log(`[decision] ${mode === 'hot' ? '热群' : '冷群'}读空气抑制提醒 ${item.key}（${evalRes.action}, conf=${evalRes.confidence.toFixed(2)}）`);
           continue;
@@ -9244,32 +9346,57 @@ async function main() {
             item.st.coldPendingSince = nowMs;
             item.st.coldLastMessage = item.meta;
           }
+          item.settled = true;
           continue;
         }
 
-        desktopAttentionQueue.set(item.key, {
-          key: item.key,
-          kind: 'group',
-          id: item.id,
-          reason: item.reason,
-          sender: item.sender,
-          senderId: item.senderId,
-          messageId: item.messageId,
-          seq: null,
-          count: item.unreadCount,
-          firstAt: item.firstAt,
-          lastAt: item.lastAt,
-          reminder: false,
-        });
-        queuedAny = true;
-        if (evalRes?.evaluated || evalRes?.dryRunTrace) {
-          decisionService.recordGroupWakeDelivered(item.key, evalRes);
-        }
+        approved.push({ item, evalRes });
       }
-      if (queuedAny && !abortedMidflight()) {
-        triggerQueuedGroupAttention();
+      if (approved.length > 0 && !abortedMidflight()) {
+        let queuedAny = false;
+        for (const { item, evalRes } of approved) {
+          const entry = {
+            key: item.key,
+            kind: 'group',
+            id: item.id,
+            reason: item.reason,
+            sender: item.sender,
+            senderId: item.senderId,
+            messageId: item.messageId,
+            seq: null,
+            count: item.unreadCount,
+            firstAt: item.firstAt,
+            lastAt: item.lastAt,
+            reminder: false,
+            ...(mode === 'cold' ? { _prevColdTriggeredAt: item.prevTriggeredAt, _prevColdPendingSince: item.prevPendingSince } : {}),
+          };
+          if (enqueueAttentionEntry(item.key, entry)) {
+            item.settled = true;
+            queuedAny = true;
+            if (evalRes?.evaluated || evalRes?.dryRunTrace) {
+              decisionService.recordGroupWakeDelivered(item.key, evalRes);
+            }
+          }
+        }
+        if (queuedAny) triggerQueuedGroupAttention();
       }
     } finally {
+      if (gen === desktopAttentionGeneration) {
+        const restoreNow = Date.now();
+        for (const item of prepared) {
+          if (item.settled) continue;
+          if (mode === 'hot') {
+            restorePassiveAttentionSignal(item, { now: restoreNow, rawHotEntry: item.rawHotEntry });
+          } else {
+            restorePassiveAttentionSignal(item, {
+              now: restoreNow,
+              prevTriggeredAt: item.prevTriggeredAt,
+              prevPendingSince: item.prevPendingSince,
+              coldMeta: item.meta,
+            });
+          }
+        }
+      }
       groupWakeEvaluationInFlight = false;
       scheduleGroupAttentionTimer();
     }
@@ -9309,9 +9436,10 @@ async function main() {
         void runGroupWakeDecisionGate('hot', readyHot);
         return;
       }
+      let queuedAny = false;
       for (const entry of readyHot) {
         hotGroupPending.delete(entry.key);
-        desktopAttentionQueue.set(entry.key, {
+        const queued = enqueueAttentionEntry(entry.key, {
           key: entry.key,
           kind: 'group',
           id: entry.id,
@@ -9325,8 +9453,11 @@ async function main() {
           lastAt: entry.lastAt,
           reminder: false,
         });
+        if (queued) queuedAny = true;
+        else restorePassiveAttentionSignal({ key: entry.key, id: entry.id, reason: 'groupFollowup' }, { now, rawHotEntry: entry });
       }
-      triggerQueuedGroupAttention();
+      if (queuedAny) triggerQueuedGroupAttention();
+      else scheduleGroupAttentionTimer();
       return;
     }
 
@@ -9352,13 +9483,16 @@ async function main() {
           void runGroupWakeDecisionGate('cold', selectedCold);
           return;
         }
+        let queuedAny = false;
         for (const [key, st] of selectedCold) {
           const [, id] = key.split(':');
           const meta = st.coldLastMessage;
+          const prevTriggeredAt = st.coldLastTriggeredAt || 0;
+          const prevPendingSince = st.coldPendingSince || 0;
           st.coldLastTriggeredAt = now;
           st.coldPendingSince = 0;
           st.coldLastMessage = null;
-          desktopAttentionQueue.set(key, {
+          const queued = enqueueAttentionEntry(key, {
             key,
             kind: 'group',
             id,
@@ -9371,9 +9505,14 @@ async function main() {
             firstAt: now,
             lastAt: meta?.lastAt || now,
             reminder: false,
+            _prevColdTriggeredAt: prevTriggeredAt,
+            _prevColdPendingSince: prevPendingSince,
           });
+          if (queued) queuedAny = true;
+          else restorePassiveAttentionSignal({ key, id, reason: 'groupActivity' }, { now, prevTriggeredAt, prevPendingSince, coldMeta: meta });
         }
-        triggerQueuedGroupAttention();
+        if (queuedAny) triggerQueuedGroupAttention();
+        else scheduleGroupAttentionTimer();
         return;
       }
     }
@@ -9384,6 +9523,7 @@ async function main() {
   function clearQueuedQQAttention({ keepNativeReminders = false } = {}) {
     if (!keepNativeReminders) expireNativeReminders();
     desktopAttentionGeneration += 1;
+    desktopAttentionP1Overflowed = false;
     deferredGroupWakeKeys.clear();
     desktopAttentionQueue.clear();
     desktopAttentionUnresolved.clear();
@@ -9450,6 +9590,7 @@ async function main() {
         st.coldLastMessage = null;
       }
     }
+    backfillOverflowedP1Attention();
     clearDesktopAttentionReminderTimer();
     armDesktopAttentionReminderCheck();
     scheduleGroupAttentionTimer();
@@ -9490,8 +9631,9 @@ async function main() {
         ))
         .slice(0, 20);
 
+      let queuedReminderCount = 0;
       for (const [key, item] of candidates) {
-        desktopAttentionQueue.set(key, {
+        const queued = enqueueAttentionEntry(key, {
           key: item.key,
           kind: item.kind,
           id: item.id,
@@ -9505,14 +9647,17 @@ async function main() {
           lastAt: item.lastAt,
           reminder: true
         });
-        item.reminderQueued = true;
+        if (queued) {
+          item.reminderQueued = true;
+          queuedReminderCount += 1;
+        }
       }
 
-      if (candidates.length > 0) {
+      if (queuedReminderCount > 0) {
         desktopAgentPendingWakeReason = 'qq-attention';
         saveDesktopAgentState();
-        log(`全局数字角色休息满一个检查间隔，补发 ${candidates.length} 个仍未读 QQ 提醒（每项最多一次）`);
-        appendActivity(`全局数字角色休息期间补发 ${candidates.length} 个仍未读 QQ 提醒`);
+        log(`全局数字角色休息满一个检查间隔，补发 ${queuedReminderCount} 个仍未读 QQ 提醒（每项最多一次）`);
+        appendActivity(`全局数字角色休息期间补发 ${queuedReminderCount} 个仍未读 QQ 提醒`);
         resumeDesktopAgentRestForAttention();
       }
       // One global timer checks all sources together. Further eligible sources wait
@@ -9645,6 +9790,7 @@ async function main() {
     expireNativeReminders();
     desktopAgentLifecycleEpoch += 1;
     desktopAttentionGeneration += 1;
+    desktopAttentionP1Overflowed = false;
     clearDesktopAgentRestTimer();
     clearDesktopAgentRestCancelTimer();
     clearDesktopAgentStartVerifyTimer();
@@ -9767,6 +9913,7 @@ async function main() {
     if (desktopAgentPendingWakeReason === 'qq-attention') {
       resumeDesktopAgentRestForAttention({ delayMs: implicit ? DESKTOP_ATTENTION_POST_REST_SETTLE_MS : 0 });
     } else {
+      demoteQueuedPassiveAttentionToPending();
       scheduleGroupAttentionTimer();
     }
   }
@@ -9836,7 +9983,8 @@ async function main() {
   function finishDesktopAgentTurn(event) {
     if (desktopAgentLifecycle !== 'active' || desktopAgentManualPromptPending > 0) return;
     if (['rest-expired', 'sleep-ended', 'scheduled-wake', 'missing-rest', 'qq-attention'].includes(desktopAgentPendingWakeReason)
-      || hasQueuedDirectAttention()) {
+      || hasQueuedDirectAttention()
+      || desktopAttentionQueue.size > 0) {
       scheduleDesktopAttentionFlush(DESKTOP_ATTENTION_POST_REST_SETTLE_MS);
     } else if (event.data?.reason?.kind === 'completed') {
       enterDesktopAgentRest(desktopAgentRestDefaultMs(), { implicit: true });
@@ -10058,9 +10206,13 @@ async function main() {
     const existing = desktopAttentionUnresolved.get(key);
     if (!existing) {
       if (desktopAttentionUnresolved.size >= DESKTOP_ATTENTION_MAX_SOURCES) {
-        const oldestKey = desktopAttentionUnresolved.keys().next().value;
-        if (oldestKey) desktopAttentionUnresolved.delete(oldestKey);
-        log(`[autonomy] 未读 QQ 提醒跟踪达到上限 ${DESKTOP_ATTENTION_MAX_SOURCES}，丢弃最早来源`);
+        const evictKey = selectAttentionEvictionKey(desktopAttentionUnresolved.entries(), reason, {
+          maxSources: DESKTOP_ATTENTION_MAX_SOURCES,
+          protectedP1Quota: DESKTOP_ATTENTION_PROTECTED_P1_QUOTA,
+        });
+        if (!evictKey) return;
+        desktopAttentionUnresolved.delete(evictKey);
+        log(`[autonomy] 未读 QQ 提醒跟踪达到上限 ${DESKTOP_ATTENTION_MAX_SOURCES}，按优先级淘汰 ${evictKey}`);
       }
       desktopAttentionUnresolved.set(key, {
         key, kind, id, reason, sender, senderId, messageId, seq,
@@ -10083,6 +10235,113 @@ async function main() {
     }
   }
 
+  function demoteQueuedPassiveAttentionToPending(now = Date.now()) {
+    for (const [key, item] of [...desktopAttentionQueue.entries()]) {
+      if (isDirectWakeReason(item?.reason)) continue;
+      desktopAttentionQueue.delete(key);
+      restorePassiveAttentionSignal(item, { now });
+    }
+  }
+
+  function enqueueAttentionEntry(queueKey, entry) {
+    const existing = desktopAttentionQueue.get(queueKey);
+    if (existing) {
+      // Never let a passive P2/P3 group cue downgrade or overwrite a queued P1 signal.
+      if (isDirectWakeReason(existing.reason) && !isDirectWakeReason(entry.reason)) {
+        return false;
+      }
+      desktopAttentionQueue.set(queueKey, entry);
+      return true;
+    }
+    if (desktopAttentionQueue.size >= DESKTOP_ATTENTION_MAX_SOURCES) {
+      const evictKey = selectAttentionEvictionKey(desktopAttentionQueue.entries(), entry.reason, {
+        maxSources: DESKTOP_ATTENTION_MAX_SOURCES,
+        protectedP1Quota: DESKTOP_ATTENTION_PROTECTED_P1_QUOTA,
+      });
+      if (!evictKey) {
+        if (isDirectWakeReason(entry.reason)) desktopAttentionP1Overflowed = true;
+        return false;
+      }
+      const evicted = desktopAttentionQueue.get(evictKey);
+      desktopAttentionQueue.delete(evictKey);
+      if (isDirectWakeReason(evicted?.reason)) {
+        desktopAttentionP1Overflowed = true;
+      } else if (evicted) {
+        restorePassiveAttentionSignal(evicted);
+      }
+      log(`[autonomy] 全局 QQ 提醒队列达到上限 ${DESKTOP_ATTENTION_MAX_SOURCES}，按优先级淘汰 ${evictKey}（${evicted?.reason ?? 'unknown'}）`);
+    }
+    desktopAttentionQueue.set(queueKey, entry);
+    return true;
+  }
+
+  function backfillOverflowedP1Attention() {
+    if (!desktopAttentionP1Overflowed) return 0;
+    if (!cfg.socialV2.enabled || ['sleeping', 'stopped'].includes(desktopAgentLifecycle)) return 0;
+    if (desktopAttentionQueue.size >= DESKTOP_ATTENTION_MAX_SOURCES) return 0;
+    const candidates = [];
+    for (const [key, st] of socialV2.conversations) {
+      if (desktopAttentionQueue.has(key)) continue;
+      const undelivered = st.unread.filter((row) => (
+        Number.isSafeInteger(row?.seq) && row.seq > 0
+        && (Number(row.stage) || 0) === 0
+        && row.reason
+        && isDirectWakeReason(row.reason)
+        && reminderEnabled(row.reason, cfg.socialV2.reminders)
+      ));
+      if (!undelivered.length) continue;
+      const latest = undelivered.at(-1);
+      const [kind, id] = key.split(':');
+      candidates.push({
+        key,
+        kind,
+        id,
+        reason: latest.reason,
+        sender: latest.sender || latest.userId || '',
+        senderId: latest.userId || '',
+        messageId: latest.messageId || null,
+        seq: latest.seq,
+        count: undelivered.length,
+        firstAt: Number(undelivered[0]?.time) || Date.now(),
+        lastAt: Number(latest.time) || Date.now(),
+      });
+    }
+    if (!candidates.length) {
+      desktopAttentionP1Overflowed = false;
+      return 0;
+    }
+    candidates.sort((a, b) => (
+      attentionPriorityTier(a.reason) - attentionPriorityTier(b.reason)
+      || a.lastAt - b.lastAt
+    ));
+    let restored = 0;
+    let remaining = 0;
+    for (const item of candidates) {
+      if (desktopAttentionQueue.size >= DESKTOP_ATTENTION_MAX_SOURCES) {
+        remaining += 1;
+        continue;
+      }
+      trackUnresolvedDesktopAttention({
+        key: item.key, kind: item.kind, id: item.id, reason: item.reason,
+        sender: item.sender, senderId: item.senderId, messageId: item.messageId,
+        seq: item.seq, now: item.lastAt,
+      });
+      const queued = enqueueAttentionEntry(item.key, {
+        key: item.key, kind: item.kind, id: item.id, reason: item.reason,
+        sender: item.sender, senderId: item.senderId, messageId: item.messageId,
+        seq: item.seq, count: item.count, firstAt: item.firstAt, lastAt: item.lastAt,
+        reminder: false,
+      });
+      if (queued) restored += 1;
+      else remaining += 1;
+    }
+    if (remaining === 0) desktopAttentionP1Overflowed = false;
+    if (restored > 0) {
+      log(`[autonomy] 提醒队列腾出空间，已从本地未读状态回填 ${restored} 个溢出 P1 提醒`);
+    }
+    return restored;
+  }
+
   function queueDesktopAttentionSignal({ key, kind, id, reason, sender, senderId, messageId, seq }) {
     if (!cfg.socialV2.enabled || ['sleeping', 'stopped'].includes(desktopAgentLifecycle)) return;
     if (!reminderEnabled(reason, cfg.socialV2.reminders)) return;
@@ -10093,25 +10352,24 @@ async function main() {
     const queueKey = reason === 'friendRequest' ? `friendRequest:${id}` : (reason === 'groupInvite' ? `groupInvite:${id}` : key);
     const existing = desktopAttentionQueue.get(queueKey);
     if (existing) {
+      if (isDirectWakeReason(existing.reason) && !isDirectWakeReason(reason)) return;
       existing.count += 1;
       const hasIncomingSeq = Number.isSafeInteger(seq) && seq > 0;
       const hasExistingSeq = Number.isSafeInteger(existing.seq) && existing.seq > 0;
-      if ((hasIncomingSeq && (!hasExistingSeq || seq >= existing.seq)) || (!hasIncomingSeq && !hasExistingSeq)) {
+      if ((hasIncomingSeq && (!hasExistingSeq || seq >= existing.seq))
+        || (!hasIncomingSeq && !hasExistingSeq)
+        || (isDirectWakeReason(reason) && !isDirectWakeReason(existing.reason))) {
         Object.assign(existing, { kind, id, reason, sender, senderId, messageId, seq: hasIncomingSeq ? seq : null });
         existing.reminder = false;
       }
       existing.lastAt = now;
     } else {
-      if (desktopAttentionQueue.size >= DESKTOP_ATTENTION_MAX_SOURCES) {
-        const oldestKey = desktopAttentionQueue.keys().next().value;
-        if (oldestKey) desktopAttentionQueue.delete(oldestKey);
-        log(`[autonomy] 全局 QQ 提醒队列达到上限 ${DESKTOP_ATTENTION_MAX_SOURCES}，丢弃最早来源`);
-      }
-      desktopAttentionQueue.set(queueKey, {
+      const queued = enqueueAttentionEntry(queueKey, {
         key, kind, id, reason, sender, senderId, messageId,
         seq: Number.isSafeInteger(seq) && seq > 0 ? seq : null,
         count: 1, firstAt: now, lastAt: now, reminder: false
       });
+      if (!queued) return;
     }
     if (desktopAgentLifecycle === 'idle') {
       desktopAgentLifecycle = 'active';
@@ -10138,6 +10396,7 @@ async function main() {
       acknowledged = true;
     }
     if (acknowledged) {
+      backfillOverflowedP1Attention();
       desktopAgentPendingSteers = desktopAgentPendingSteers.filter((entry) =>
         entry.batch.some(([batchKey, batchItem]) => (
           Number.isSafeInteger(batchItem.seq) && batchItem.seq > 0
@@ -10148,6 +10407,8 @@ async function main() {
       if (desktopAttentionQueue.size === 0 && desktopAgentPendingWakeReason === 'qq-attention') {
         desktopAgentPendingWakeReason = '';
         saveDesktopAgentState();
+      } else if (desktopAttentionQueue.size > 0 && desktopAgentLifecycle === 'active') {
+        scheduleDesktopAttentionFlush();
       }
     }
     return acknowledged;
@@ -10194,8 +10455,10 @@ async function main() {
       if (accepted && item.reminder === true) continue;
       const newer = desktopAttentionQueue.get(key);
       if (newer) {
+        if (isDirectWakeReason(newer.reason) && !isDirectWakeReason(item.reason)) continue;
         newer.count += item.count;
-        if (Number.isSafeInteger(item.seq) && item.seq > (newer.seq || 0)) {
+        if ((Number.isSafeInteger(item.seq) && item.seq > (newer.seq || 0))
+          || (isDirectWakeReason(item.reason) && !isDirectWakeReason(newer.reason))) {
           Object.assign(newer, {
             kind: item.kind, id: item.id, reason: item.reason, sender: item.sender,
             senderId: item.senderId, messageId: item.messageId,
@@ -10203,16 +10466,25 @@ async function main() {
           });
         }
         if (item.reminder === true && newer.seq === item.seq) newer.reminder = true;
+      } else {
+        const queued = enqueueAttentionEntry(key, item);
+        if (!queued && !isDirectWakeReason(item.reason)) {
+          restorePassiveAttentionSignal(item);
+        }
       }
-      else desktopAttentionQueue.set(key, item);
     }
     // A turn may have entered rest while an unaccepted batch was in flight.
-    // Treat those newly requeued signals as attention that can interrupt rest
+    // Treat those newly requeued direct signals as attention that can interrupt rest
     // after the post-turn settle buffer so DSH does not drop a rapid wake.
     if (!accepted && desktopAgentLifecycle === 'resting' && desktopAttentionQueue.size > 0) {
-      desktopAgentPendingWakeReason = 'qq-attention';
-      saveDesktopAgentState();
-      resumeDesktopAgentRestForAttention({ delayMs: DESKTOP_ATTENTION_POST_REST_SETTLE_MS });
+      if (hasQueuedDirectAttention()) {
+        desktopAgentPendingWakeReason = 'qq-attention';
+        saveDesktopAgentState();
+        resumeDesktopAgentRestForAttention({ delayMs: DESKTOP_ATTENTION_POST_REST_SETTLE_MS });
+      } else {
+        demoteQueuedPassiveAttentionToPending();
+        scheduleGroupAttentionTimer();
+      }
     }
   }
 
@@ -10278,9 +10550,13 @@ async function main() {
     if (desktopAttentionFlushPromise) return desktopAttentionFlushPromise;
     desktopAttentionFlushDueAt = 0;
     if (!dshReady || desktopAgentResetting || desktopAgentLifecycle !== 'active') return;
-    let batch = [...desktopAttentionQueue.entries()]
-      .sort((a, b) => a[1].lastAt - b[1].lastAt)
-      .slice(-20);
+    const entries = [...desktopAttentionQueue.entries()];
+    const eligible = desktopAgentTurnActive
+      ? entries.filter(([, item]) => isDirectWakeReason(item.reason))
+      : entries;
+    let batch = eligible
+      .sort((a, b) => attentionPriorityTier(a[1].reason) - attentionPriorityTier(b[1].reason) || a[1].lastAt - b[1].lastAt)
+      .slice(0, 20);
     const wakeReason = desktopAgentPendingWakeReason;
     if (batch.length === 0 && (!wakeReason || desktopAgentTurnActive)) return;
     const epoch = desktopAgentLifecycleEpoch;
@@ -10302,9 +10578,14 @@ async function main() {
           requeueDesktopAttentionBatch(batch);
           return;
         }
-        if (desktopAgentTurnActive && batch.length === 0) {
-          requeueDesktopAttentionBatch(batch);
-          return;
+        // Re-check active turn right before submission: if a turn started while
+        // preparing (or DSH reported running=true), only direct P1 signals may
+        // steer; passive P2/P3 cues must be requeued to wait for turn end.
+        if (desktopAgentTurnActive) {
+          const { direct, passive } = splitAttentionBatchForActiveTurn(batch);
+          if (passive.length > 0) requeueDesktopAttentionBatch(passive);
+          batch = direct;
+          if (batch.length === 0) return;
         }
         const turnWasActive = desktopAgentTurnActive;
         const lines = batch.map(([, item]) => {
@@ -10423,6 +10704,7 @@ async function main() {
     } finally {
       if (desktopAttentionFlushPromise === promise) {
         desktopAttentionFlushPromise = null;
+        backfillOverflowedP1Attention();
         // Also handle an ended turn when preparation discarded a QQ batch
         // after its reminder switch was disabled.
         if (epoch === desktopAgentLifecycleEpoch
@@ -10675,6 +10957,12 @@ async function main() {
     } else {
       unreadStore?.save?.(key, qqSourceMetadata(key, next), st.unread);
       Object.assign(st, next);
+    }
+    if (next.unreadMessageCount === 0) {
+      const queuedPassive = desktopAttentionQueue.get(key);
+      if (queuedPassive && !isDirectWakeReason(queuedPassive.reason)) {
+        desktopAttentionQueue.delete(key);
+      }
     }
   }
 
