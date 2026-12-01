@@ -57,6 +57,31 @@
     "timeZone": "Asia/Shanghai",
     "cliPath": ""
   },
+  "devAgent": {
+    "enabled": true,
+    "worker": {
+      "autoStart": true,
+      "pollMs": 3000,
+      "opencodeCli": "",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "variant": "",
+      "agent": "",
+      "autoApprove": true,
+      "timeoutMs": 3600000
+    },
+    "mainSession": {
+      "mode": "read-only"
+    },
+    "restart": {
+      "enabled": true,
+      "script": "restart.bat",
+      "timeoutMs": 120000,
+      "waitReadyMs": 180000
+    },
+    "checks": { "enabled": true, "npmTest": false, "timeoutMs": 600000 },
+    "rollback": { "auto": false },
+    "retentionDays": 30
+  },
   "chatLearning": {
     "enabled": true,
     "slang": true,

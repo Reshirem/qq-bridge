@@ -8,8 +8,8 @@
 
 1. 在原仓库目录运行 `git pull --ff-only` 和 `npm install`。沿用现有 `config.json` 和 `state/`，其中保存角色会话、提醒、学习成果和记忆数据。
 2. 如旧版 `config.json` 仍配置 `"qqBackend": "snowluma"`，请移除该字段或改为 `"native"`（新版已移除 SnowLuma 通道，显式配置非 `native` 会在启动时立即报错；旧的 `snowluma` 配置段落会被安全忽略）。首次切换到桌面 QQ 通道需准备原生依赖和当前账号的数据库密钥。[独立通道安装](NTQQ_ATTENTION.md#新机器安装)
-3. 在仓库根目录运行 `node scripts/setup-dsh.mjs desktop`（Web profile 用 `web`，自定义 profile 用实际名称）。脚本移除旧的 `mcp-snowluma`、`mcp-snowluma-host` 等桥接注册项，安装由 DSH MCP manager 纳管的 `mcp-qq` 和 `mcp-qq-memory`。需要 DSH 0.2.2 系列的 manager（已验证 0.2.2-rc.3）；旧宿主追加 `--legacy-mcp` 沿用直连模式。
-4. 等当前角色回合结束，完整退出并重新打开 DSH，然后用原来的方式重启 qq-bridge。桥接会接续原角色会话，工具名迁移本身无需重建会话。旧会话历史可能仍出现 `mcp__snowluma__*`。在新回合用 `mcp__qq__qq_status` 核对桌面 QQ 连接与原库只读状态。[验证](#验证)
+3. 在仓库根目录运行 `node scripts/setup-dsh.mjs desktop`（Web profile 用 `web`，自定义 profile 用实际名称）。脚本移除旧的 `mcp-snowluma`、`mcp-snowluma-host` 等桥接注册项，安装由 DSH MCP manager 纳管的 `mcp-qq`、`mcp-qq-memory` 与 `mcp-dev`（编程交接队列）。需要 DSH 0.2.2 系列的 manager（已验证 0.2.2-rc.3）；旧宿主追加 `--legacy-mcp` 沿用直连模式。
+4. 等当前角色回合结束，完整退出并重新打开 DSH，然后用原来的方式重启 qq-bridge。桥接会接续原角色会话，工具名迁移本身无需重建会话。旧会话历史可能仍出现 `mcp__snowluma__*`。在新回合用 `mcp__qq__qq_status` 核对桌面 QQ 连接与原库只读状态。改了 `dsh/agent-presets/desktop-agent/agent.cordis.yml` 的插件行（例如新增 `tool-fs` / `tool-fs-search` / `tool-pwsh` 这些 preset 自带的工具行）同样必须重启 DSH 才生效，重启后可用 `node scripts/check-agent-tool-surface.mjs` 从真实会话的 `request/header` 复查工具清单。[验证](#验证)
 
 仅更新 WebUI 静态文件（例如长期记忆「浏览全部」的翻页修复）时，更新仓库后刷新浏览器即可。
 
@@ -91,7 +91,7 @@ DSH 使用自定义根目录时，在同一 PowerShell 窗口先设置 `$env:DSH
 脚本会：
 
 1. 从 `dsh/agent-presets/` 的权威源生成唯一 `desktop-agent` 的 bundle patch，连同后台任务预设（`presets/background.patch.yml` 中的 `memory-organizer`、`chat-learning`、`market-analysis`、`memory-curator`）和用于 QQ 关系对象身份标记的 `qq-agent-presets.ownerQQ` 设置层一并注册进同一个 `qq-agent-presets` bundle。
-2. 将 `mcp-qq` 和 `mcp-qq-memory` 两个条目写入目标 profile 的 `cordis.patch.yml`，通过 `qq-agent-presets/managed-mcp.mjs` 注册到宿主 MCP manager；显式 `--legacy-mcp` 时仍用旧 `dsh-mcp-client`。仅替换桥接自己的注册项，不覆盖其他服务或 manager 配置，并清理旧的 `mcp-snowluma`、`mcp-snowluma-host` 和 `mcp-web-search-safe` 注册。网页搜索使用 DSH 自带工具。记忆 MCP 始终由桥接托管；只有配置并启用 A_Memorix 后才能实际读写。
+2. 将 `mcp-qq`、`mcp-qq-memory` 与 `mcp-dev` 三个条目写入目标 profile 的 `cordis.patch.yml`，通过 `qq-agent-presets/managed-mcp.mjs` 注册到宿主 MCP manager；显式 `--legacy-mcp` 时仍用旧 `dsh-mcp-client`。仅替换桥接自己的注册项，不覆盖其他服务或 manager 配置，并清理旧的 `mcp-snowluma`、`mcp-snowluma-host` 和 `mcp-web-search-safe` 注册。网页搜索使用 DSH 自带工具。记忆 MCP 始终由桥接托管；只有配置并启用 A_Memorix 后才能实际读写。
 3. 从目标 profile 清理不再使用的 bundle，并注册合并后的 `qq-agent-presets`。
 4. 在 `plugins/qq-agent-presets` 源码目录安装 bundle 自身依赖，并检查自定义压缩模块语法；随后尝试执行 `dsh plugin --profile <profile> install` 安装 profile bundle。若 DSH CLI 不可用，会提示手动执行 profile 安装命令。
 
@@ -117,7 +117,7 @@ node scripts/build-agent-preset-patches.mjs
 
 安装完成后，重启 DSH（或重新加载 profile），使 preset、ownerQQ 设置、工具会话绑定守卫和 MCP 工具生效。QQ 工具调用由 qq-bridge 校验会话凭证。脚本不设置 DSH 运行模式，也不创建 `state/mode.json`。`ownerQQ` 设置位于 `qq-agent-presets.ownerQQ`。
 
-电脑操作能力要求目标 profile 已安装并启用 `dsh-computer-use-win`，并配置本项目的 QQ MCP servers。项目只读取 computer-use 插件的工具命名空间并在 preset 中授权，不复制或打包插件本体。`desktop-agent` 可使用 `mcp__wincu__*`、完整的当前 `mcp__qq__*` QQ 工具集、可选配置的 `mcp__qq-memory__*` 记忆工具。数字角色可访问账号中的 QQ 会话，不受提醒来源或 `ownerQQ` 限制。群名片和昵称不参与 owner 判断。记忆工具通过桥接 API 访问固定的 A_Memorix namespace，MCP 不接触 A_Memorix 数据文件或 namespace API key。完整的群管理 API 不在这套工具里，其它 MCP 和 DSH 本地执行工具仍被拒绝。会话可由 WebUI 任务或 QQ 注意信号懒创建；WebUI 也可单独创建持久会话而不启动模型回合。
+电脑操作能力要求目标 profile 已安装并启用 `dsh-computer-use-win`，并配置本项目的 QQ MCP servers。项目只读取 computer-use 插件的工具命名空间并在 preset 中授权，不复制或打包插件本体。`desktop-agent` 可使用 `mcp__wincu__*`、完整的当前 `mcp__qq__*` QQ 工具集、可选配置的 `mcp__qq-memory__*` 记忆工具。数字角色可访问账号中的 QQ 会话，不受提醒来源或 `ownerQQ` 限制。群名片和昵称不参与 owner 判断。记忆工具通过桥接 API 访问固定的 A_Memorix namespace，MCP 不接触 A_Memorix 数据文件或 namespace API key。完整的群管理 API 不在这套工具里；其他已装 MCP 与 DSH 本机工具按当前 profile 的注册面提供，写代码与执行命令类工具由 `main-tool-guard.mjs` 隐藏并移交 `mcp__dev__*`。会话可由 WebUI 任务或 QQ 注意信号懒创建；WebUI 也可单独创建持久会话而不启动模型回合。
 
 ### 图片与动图依赖
 
@@ -156,7 +156,7 @@ node scripts/test-preset-local-tools.mjs
 node scripts/test-audit-setup-guards.mjs
 ```
 
-确认 DSH `agentPresets/list` 能列出 `desktop-agent`。全局数字角色应看到 `mcp__wincu__*`、完整的 `mcp__qq__*` 和 `mcp__qq-memory__*`。`web_search` 与 `web_fetch` 由 DSH `tool-web` 行的 `search` / `fetch` 配置控制，本仓库 preset 默认启用；是否提供给当前模型步骤还取决于 DSH 当前提供方的就绪状态。`ask_user_question` 和 `todo_write` 不再由 `desktop-agent` 挂载。shell、通用文件工具、子代理或 Harness 管理工具也不应出现。记忆未启用时，调用记忆工具会收到明确的配置错误。缺少 `desktop-agent` 时，桥接不会回退到 DSH 默认 preset。
+确认 DSH `agentPresets/list` 能列出 `desktop-agent`。全局数字角色应看到 `mcp__wincu__*`、完整的 `mcp__qq__*` 和 `mcp__qq-memory__*`。`web_search` 与 `web_fetch` 由 DSH `tool-web` 行的 `search` / `fetch` 配置控制，本仓库 preset 默认启用；是否提供给当前模型步骤还取决于 DSH 当前提供方的就绪状态。`ask_user_question` 和 `todo_write` 不再由 `desktop-agent` 挂载。写类工具（`write`、`edit`、`apply_patch`、`pwsh`、`bash`）应不可见，只读的 `read`/`read_image`/`glob`/`grep` 与 `mcp__dev__*` 应可见。记忆未启用时，调用记忆工具会收到明确的配置错误。缺少 `desktop-agent` 时，桥接不会回退到 DSH 默认 preset。
 
 `verify-dsh-current.mjs` / `npm run verify:dsh` 不是只读检查：会创建真实测试会话并调用模型，且部分检查仍依赖旧版 profile 模块布局，不能作为新版桌面 ASAR 或 MCP manager 的完整兼容证明。不要在只读外部程序的排查中运行它；需要真实模型验证时再明确安排。当前版本可先运行本文的隔离 compaction / managed MCP 测试，核对现有角色工具回执则使用上面的 `probe:tools`。
 
@@ -165,7 +165,7 @@ node scripts/test-audit-setup-guards.mjs
 - **QQ 来信没有唤醒角色**。先在「系统运维 → 诊断与维护」确认桌面 QQ 通道与原库连接状态，再看「QQ 消息 → 提醒与发送」的开关和群聊触发词。核对角色是否睡眠或已停止，以及 `desktop-agent` 是否出现在 DSH 的预设清单。
 - **数字角色会话不可用**：确认 `desktop-agent` 已出现在 DSH preset 清单，且 DSH profile 中的 `dsh-computer-use-win` 已启用；更新 bundle 后重启 DSH，再从 WebUI 提交任务或触发一条 QQ 注意信号。
 - **`cannot resolve profile bundle`**：从仓库目录运行 `dsh plugin --profile <profile> install`，确认 profile 的 `package.json` 已注册 `qq-agent-presets`，然后重启 DSH。
-- **MCP 工具不见了**：检查目标 profile 的 `cordis.patch.yml` 是否包含 `mcp-qq`、`mcp-qq-memory` 两个条目及当前仓库路径，重跑 `node scripts/setup-dsh.mjs <profile>` 并重启 DSH。
+- **MCP 工具不见了**：检查目标 profile 的 `cordis.patch.yml` 是否包含 `mcp-qq`、`mcp-qq-memory`、`mcp-dev` 三个条目及当前仓库路径，重跑 `node scripts/setup-dsh.mjs <profile>` 并重启 DSH。
 - **preset 未出现**：检查 `qq-agent-presets` bundle 是否注册并安装，再运行 `node scripts/build-agent-preset-patches.mjs --check`；修改源文件后需重新生成 patch 并重启 DSH。
 - **更新后后台会话报「未知的后台 preset」**。更新前已启动的 DSH Desktop 可能仍缓存旧插件。待当前角色回合结束后完全退出并重新打开 DSH Desktop，桥接重连后会在下一批任务重新尝试 Host。预建失败的批次会走隔离的 headless。可运行 `node scripts/test-background-presets-dsh.mjs`，用临时 profile 和模拟模型验证四个后台 preset。
 - **401 / Cookie 鉴权失败**：确认 `DSH_HOME` 指向当前 DSH 根目录且本机凭据可读。`dsh.authToken` 通常应留空；详见根目录 README 的配置说明。

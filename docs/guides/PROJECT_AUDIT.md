@@ -40,6 +40,7 @@
 | QQ 唤醒 | `src/autonomy-policy.js`、`src/bridge.js` | fork 后整理：私聊、发给机器人的原生 @、验证过的回复/引用、配置关键词，以及**当前选中人格卡**名称；普通群消息正文不自动交给模型 |
 | 未处理提醒 | `src/bridge.js` | fork 后新增：消息未被连续读取水位覆盖时，进入休息后全局每分钟检查一次，最多补发一次；指数退避恢复期间不检查 |
 | DSH 提示词与 preset 守卫 | `dsh/agent-presets/desktop-agent/`、`plugins/qq-agent-presets/`、`src/desktop-agent-prompt-templates.js` | fork 后新增/重组：模块化固定前缀、运行时模板、`desktop-agent` 工具限制；不再按 QQ 群映射多个 DSH agent |
+| 编程交接与独立 dev 子服务 | `src/dev-tasks.js`、`src/mcp-dev.js`、`src/dev-worker.js`、`plugins/qq-agent-presets/main-tool-guard.mjs`、`/api/dev/*` | fork 后新增：主会话保留只读与观察工具、隐藏写类工具并改用 `mcp__dev__*` 提交 plan；独立进程直调本机 opencode 改代码、跑离线校验、按需重启桥接并按「桥接 → DSH」顺序判活，详见 [DEV_SUBSERVICE_QUEUE.md](DEV_SUBSERVICE_QUEUE.md) |
 | A_Memorix 长期记忆 | `src/a-memorix-gateway.js`、`src/mcp-memory-safe.js`、`src/a-memorix-readonly.js` | fork 后新增：Gateway 搜索/写入/读取/删除工具与控制台管理；原始段落浏览走 Python SQLite 只读适配器 |
 | WebUI 管理和观察 | `public/`、`src/bridge.js` | 原控制台为底，fork 后扩展全局会话、人格卡、提示词、长期记忆和成本页面 |
 

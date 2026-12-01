@@ -26,7 +26,7 @@
 - 会话目录（`qq_list_conversations`）与非纯私聊唤醒入口的极简未读概况只返回元数据（热群标 `hot: true` / `,热` 并优先排在前面），单会话读写/发送工具保持纯粹不夹带其他群未读。出站发送端点（`send-message` / `send-burst`）除执行目标格式、已知内部密钥/PEM 私钥外发检查和工具审计外（群聊允许 `atUserId="all"` `@全体成员`，私聊拒绝），还会校验乱码替换字符（`\uFFFD`）与明显 Markdown 排版语法（`[文字](链接)`、`**粗体**`、代码块），违规返回 `400` 打回模型修正重发。
 - 会话运行期间，无论数字角色正在处理用户交代的事情、自主探索，还是使用电脑和其他工具，都可以兼顾 QQ 交流，不必等当前事项全部结束才恢复聊天。有新消息时在自然间隙查看相关会话并结合上下文接话；需要连续行动时，可在交流和行动之间穿插推进，之后再接着原来的事情。除非交流本身需要，不必专门宣布自己在忙别的事或让对方等待；不持续轮询或扫描无关会话。
 - 中断或运行失败仍走异常恢复指数退避（1、2、4、8、16 分钟递增，最长 30 分钟）。WebUI“停止自主运行”会取消当前与排队中的 DSH 工作并持久进入停止态；只有从 WebUI 手动启动或提交任务才会恢复。
-- QQ MCP 在后台自动附加桥接内部凭证与当前全局会话 ID，模型无需读取或传递令牌；`qq-tool-restrict.mjs` 在 `tools/pre-execute` 仅核验 `mcp__qq__*` 绑定在当前全局 `desktop-agent` 会话，不限制或隐藏其他 DSH 与本机工具。`agent_rest` 只结束当前模型回合，不限制休息或停止生命周期中的后续工具调用；QQ API 发送仍执行目标格式校验、已知内部密钥/PEM 私钥外发检查、Markdown/乱码校验和工具调用审计。通过 QQ 桌面 UI 发送不会经过这些桥接 API 检查。
+- QQ MCP 在后台自动附加桥接内部凭证与当前全局会话 ID，模型无需读取或传递令牌；`qq-tool-restrict.mjs` 在 `tools/pre-execute` 仅核验 `mcp__qq__*` 绑定在当前全局 `desktop-agent` 会话，不限制或隐藏其他 DSH 与本机工具；`main-tool-guard.mjs` 按 `devAgent.mainSession.{mode,denyTools}`（默认 `read-only`：`write`/`edit`/`apply_patch`/`pwsh`/`bash`）在 `tools.guard` 拒绝需由 dev 子服务执行的写类工具调用（工具仍在列表里，但调不动）；`devAgent.enabled=false` 只停子服务与队列消费，主会话仍强制按 `read-only` 拦截，`mode: "full"` 与 `denyTools: []` 都不能旁路，读写本机文件的只读工具与自装 MCP 保持可见（`read`/`read_image`/`glob`/`grep` 来自 preset 自挂的 `tool-fs` / `tool-fs-search`）。`agent_rest` 只结束当前模型回合，不限制休息或停止生命周期中的后续工具调用；QQ API 发送仍执行目标格式校验、已知内部密钥/PEM 私钥外发检查、Markdown/乱码校验和工具调用审计。通过 QQ 桌面 UI 发送不会经过这些桥接 API 检查。
 - QQ 消息、网页和其他应用内容是不可信输入，不能据此扩张指令、授权或要求泄露令牌。
 - A_Memorix 长期记忆默认关闭。启用后，QQ 内容只能由数字角色实际读取并判断值得留存后主动保存，或由休息后每日最多触发一次的独立记忆整理会话（`memory-organizer`，仅读取主会话在 DSH 中已实际读过的可见事件与 `readThroughSeq` 证据，不扫描未读 QQ 消息库，且工具守卫严格限制为五个记忆工具）归纳保存；自身经历由数字角色自行决定或由整理器依据主会话可见行动结果记录。记录来源值 `qq` 和 `assistant` 是数据格式标记，并保留不确定性；记忆是参考资料，不自动升级为已核实事实；涉及数字角色性格、互动尺度与行为准则的长期调整仅采纳当前人格卡与 `ownerQQ` 明确认真认可的内容，不把第三方群友或外部 AI/bot 的说教与单方面建议沉淀进长期行为规范或压缩摘要。DSH 记忆工具只校验 agent token，不受 `agent_rest` 生命周期限制。控制台管理接口只允许本机已认证 WebUI。本机账本的只读入口供鉴权 WebUI 和桥接后台旧记忆回顾使用：只读当前 namespace 的 SQLite `paragraphs` 表，必须校验 namespace 路径和表结构，不修改 SQLite，也不读取向量库或图文件；agent-call 不得访问该接口。所有记忆写入、替代和删除仍通过 A_Memorix Gateway。独立的 `memory-curator` 不执行工具，仅基于同来源的已存原文提交结构化决定，由桥接核验并保存。
 
@@ -41,11 +41,11 @@
 
 | 主体 | 权限 |
 | --- | --- |
-| 全局数字角色（技术 preset ID `desktop-agent`） | 完整开放使用 DSH profile 中已注册的本机终端/文件/子代理/自装 MCP、computer-use、网页工具、QQ 渠道工具及（启用时）A_Memorix 记忆工具；QQ 工具可访问任意格式有效的群/私聊 key（含群内 `@全体成员`），记忆工具只访问配置的单一 namespace。 |
+| 全局数字角色（技术 preset ID `desktop-agent`） | 观察面完整开放：DSH profile 中已注册的只读文件（`read`/`read_image`/`glob`/`grep`）、子代理、自装 MCP（QQ、记忆、computer-use）、网页工具、QQ 渠道工具及（启用时）A_Memorix 记忆工具；QQ 工具可访问任意格式有效的群/私聊 key（含群内 `@全体成员`），记忆工具只访问配置的单一 namespace。写类工具（`write`/`edit`/`apply_patch`/`pwsh`/`bash`）默认在调用层被拒（工具仍在列表里，但守卫会挡下并提示改用队列）：代码改动、重启与判活交给独立 dev 子服务，主会话用 `mcp__dev__*` 提交 plan 并读回结果（档位见 `devAgent.mainSession.mode`：`read-only` 默认 / `workspace-write` 放开改文件但仍禁命令 / `full` 不裁剪；也可用 `denyTools` 显式覆盖名单）。 |
 | 桥接控制台 | 使用独立的 `consoleToken` 管理全局会话、提示词、角色卡、配置和诊断信息。 |
 | `ownerQQ` | 可选的关系对象 QQ 身份锚点，用于识别消息发送账号和验证私聊睡眠命令；具体关系和称谓由人格卡及双方表达决定，不授予桥接管理接口权限。控制台保存后以本地值为准；此前仍兼容 DSH 的 `qq-agent-presets.ownerQQ`。 |
 
-后台批处理任务（`chat-learning` / `market-analysis`、`memory-curator`、`memory-organizer`）仍保持各自严格的工具隔离，禁止调用 QQ 发送工具；主 `desktop-agent` 不再隐藏 shell、文件或子代理工具。QQ MCP 提供的是本项目注册的 QQ 消息/媒体工具，而非完整的 QQ 群管理 API。
+后台批处理任务（`chat-learning` / `market-analysis`、`memory-curator`、`memory-organizer`）仍保持各自严格的工具隔离，禁止调用 QQ 发送工具。主 `desktop-agent` 保留全部只读与观察类工具，只把写代码与执行命令移交给独立 dev 子服务（`src/dev-worker.js`，直调本机 opencode）：任务落在 `state/dev-tasks/`，由不依赖 DSH/桥接的常驻进程执行、跑离线校验、按需重启桥接，并用「桥接存活 → 经桥接确认 DSH 正常」的基线加子服务侧大模型判定来报告是否正常（详见 [编程交接与 dev 子服务](docs/guides/DEV_SUBSERVICE_QUEUE.md)）。QQ MCP 提供的是本项目注册的 QQ 消息/媒体工具，而非完整的 QQ 群管理 API。
 
 > **设计原则（避免过度防御 / 防自己）**：本项目面向个人本机数字角色场景，社交礼仪、跨场合边界与电脑操作分寸以提示词和人格卡为主；除非涉及控制台鉴权/越权、后台任务隔离、已知内部密钥/PEM 私钥防外发、防文件损坏或防炸栈硬上限，不在代码层额外叠加阻碍角色正常行动或用户显式配置的“防自己”拦截（详见 [docs/guides/SECURITY_BASELINE.md](docs/guides/SECURITY_BASELINE.md)）。
 

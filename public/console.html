@@ -676,6 +676,35 @@
       <div class="meta" id="dshEffortNote"></div>
       <div class="meta" id="dshEffortSideEffect"></div>
     </section>
+<section id="section-dev" data-page="model" hidden class="card span-all">
+      <h2 data-note="保存后下一条任务生效">编程交接子服务（opencode）</h2>
+      <p class="meta">主会话只负责读代码、写 plan；改代码、跑校验、重启桥接/DSH 与判活由独立的 dev 子服务执行，它直接调用本机 opencode CLI。这里选择它用哪个模型：留空表示用 opencode 自己的默认模型。</p>
+      <div class="meta">状态：<span id="devStatusText" role="status">尚未读取</span></div>
+      <div class="row" style="margin-top:10px">
+        <label for="devModelSelect">opencode 模型</label>
+        <select id="devModelSelect" style="flex:1 1 320px"></select>
+        <button id="devModelRefresh" class="small" type="button">刷新目录</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label for="devModelVariant">思考程度</label>
+        <select id="devModelVariant" style="flex:0 1 200px"></select>
+        <span class="meta" id="devVariantNote"></span>
+        <button id="devModelSave" type="button">保存</button>
+        <span class="meta" id="devModelMsg" role="status"></span>
+      </div>
+      <div class="meta" id="devModelNote"></div>
+      <details class="settings-group" style="margin-top:8px">
+        <summary>手动填写 model id</summary>
+        <div class="settings-content">
+          <p class="meta">目录读不到（opencode 未安装、CLI 路径不对或模型清单为空）时，可直接填 <code>provider/model</code>。桥接只校验形状，是否可用由 opencode 自己判断；保存后原样传给 <code>--model</code>。也可以直接粘 <code>provider/model#high</code> 这种带思考档的写法。</p>
+          <div class="row">
+            <label for="devModelInput">model id</label>
+            <input type="text" id="devModelInput" maxlength="160" autocomplete="off" spellcheck="false" placeholder="opencode/deepseek-v4.1-flash-free">
+            <button id="devModelManualSave" class="small" type="button">保存手填</button>
+          </div>
+        </div>
+      </details>
+    </section>
 <section id="section-decision" data-page="decision" hidden class="card span-all">
       <div class="memory-heading">
         <div>

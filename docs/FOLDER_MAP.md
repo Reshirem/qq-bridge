@@ -8,7 +8,7 @@
 | --- | --- |
 | `src/` | 桥接运行时、DSH/桌面 QQ 独立通道客户端、MCP 服务与独立辅助模块 |
 | `dsh/agent-presets/` | 唯一全局 `desktop-agent` preset 及固定前缀模块的权威源 |
-| `plugins/` | `qq-agent-presets` bundle：主会话与后台分组 preset patch、旧记忆回顾专用入口 `memory-curator.mjs`、后台模型选择命令 `background-model.mjs`、工具守卫、上下文压缩钩子、DSH 纳管 MCP、`ownerQQ` 设置及可选 Maa-Agent 接入 |
+| `plugins/` | `qq-agent-presets` bundle：主会话与后台分组 preset patch、旧记忆回顾专用入口 `memory-curator.mjs`、后台模型选择命令 `background-model.mjs`、工具守卫（`qq-tool-restrict.mjs` 绑定 QQ 会话、`main-tool-guard.mjs` 把改代码/执行命令交给 dev 子服务）、上下文压缩钩子、DSH 纳管 MCP、`ownerQQ` 设置及可选 Maa-Agent 接入 |
 | `public/` | 桥接本地控制台页面（运行总览、主会话、QQ 消息、长期记忆、学习与素材、令牌与花费、系统运维） |
 | `roles/` | 可由管理员管理的人格卡；格式见 `roles/README.md` |
 | `scripts/` | 离线回归脚本、DSH 安装/核验脚本、桌面 QQ 原生读取器与 Frida 探针、A_Memorix 部署脚本和辅助工具 |
@@ -33,6 +33,7 @@
 | `mcp-qq.js` | `mcp__qq__*` QQ 消息、合并转发、分级看图、视频抽帧、表情、戳一戳、当前通道状态及主动休息工具 |
 | `mcp-web-search-safe.js` / `web-search.js` / `safe-fetch.js` | 桥接侧有界搜索与网页抓取（协议/凭据、IPv4 优先故障切换、重定向与体积校验） |
 | `mcp-memory-safe.js` / `a-memorix-gateway.js` / `a-memorix-readonly.js` | A_Memorix Gateway 客户端、受全局 agent token 保护的 DSH 五个记忆工具，以及 WebUI 全量原始段落的本机 SQLite 只读适配器 |
+| `dev-tasks.js` / `mcp-dev.js` / `dev-worker.js` / `dev-models.js` | 编程交接队列：队列校验与原子落盘、`mcp__dev__*` 写入前端（主会话只写 plan）、独立常驻子服务（直调本机 opencode 改代码/重启/判活）、opencode CLI 解析、模型目录与思考档（`opencode models` + `api GET /api/model`） |
 | `memory-curator.js` / `curator-tool-guard.mjs` / `dsh-headless.js` | 存量记忆分组、版本核验、可恢复写入与撤销，无工具回顾守卫，以及后台任务共享的 CLI 和模型选择 |
 | `memory-organizer.js` / `memory-organizer-tool-guard.mjs` | 休息后每日独立长期记忆整理队列、DSH 持久事件证据提取（含桌面工具结果压缩）与整理专用工具守卫 |
 | `media-normalize.js` / `media-detail.js` / `media-video.js` / `ffmpeg-resolve.js` / `forward.js` | 预览缩图与 GIF 抽帧拼图、`qq_get_image_detail` 单图原图读取/重编码/EXIF 正向裁剪、`qq_get_message_video` 视频 FFmpeg 多帧抽帧拼图、通用 FFmpeg 路径解析与合并转发处理 |
@@ -53,13 +54,14 @@
 | 类别 | 用途 | 注意事项 |
 | --- | --- | --- |
 | `test-*.mjs` / `test_ntqq_*.py` | 离线回归、契约和边界检查 | 是否纳入总审计清单以 `scripts/test-audit.mjs` 为准；Python 测试验证 NTQQ 原库只读历史与媒体 |
-| `test-dsh-*.mjs` / `test-*-dsh.mjs` | DSH 协议、会话队列投影及本机 DSH 隔离集成测试 | 部分 `*-dsh.mjs` 需要本机已安装 DSH（使用临时空 `DSH_HOME`）；执行前查看脚本说明 |
+| `test-dsh-*.mjs` / `test-*-dsh.mjs` | DSH 协议、会话队列投影及本机 DSH 隔离集成测试 | 部分 `*-dsh.mjs` 需要本机已安装 DSH（使用临时空 `DSH_HOME`）；执行前查看脚本说明。`test-agent-preset-tools-dsh.mjs` 会在临时 profile 里真实组装一次 `desktop-agent` preset（假模型服务记录 tools），验证主会话拿到 `read`/`glob`/`grep` 且 read-only 档位下 `write` 被守卫拒绝；`test-background-presets-dsh.mjs` 同理验证后台学习/整理预设 |
 | `setup-dsh.mjs` / `build-agent-preset-patches.mjs` | 生成 preset bundle patch 并安装/更新目标 DSH profile 配置 | `setup-dsh.mjs` 会写入目标 DSH profile，先核对 `<profile>` 参数 |
 | `ntqq_*.py` / `ntqq_vfs.c` / `build_ntqq_vfs.py` / `ntqq-probe/*` | Windows 桌面 QQ 独立通道的只读 SQLCipher VFS、常驻历史/媒体读取服务与 Frida 进程内通信/诊断工具 | 依赖 `state/ntqq-reader/venv` 与 `state/ntqq-probe/venv`；`send_test.py` 会真实发消息，勿在离线排查中误跑 |
 | `a-memorix.ps1` / `a-memorix-readonly-list.py` | 本机 A_Memorix 部署/启停管理脚本与 WebUI 原始记忆段落 SQLite 只读分页读取器 | 运行数据保存在 `state/a-memorix/` |
 | `maa-agent.mjs` / `maa-agent-navigation.patch` | 可选明日方舟 Maa-Agent 模块的安装、诊断与禁用工具 | 按需启用，状态保存在 `state/maa-agent/install.json` |
 | `verify-*.mjs` / `scan-dsh-tool-names.mjs` | 配置、persona schema 与 DSH 工具名对账脚本 | `verify-dsh-current.mjs` 会创建真实会话并调用模型，仅在获准在线实测时执行 |
 | `probe-*.mjs` | 查询 DSH 的实际协议与连接健康 | 按需执行；读取配置或连入运行服务前检查脚本行为 |
+| `check-agent-tool-surface.mjs` | 从本机 `~/.dsh/sessions/**/session.v4.jsonl(.zstd)` 的 `request/header` 读回某个 preset 真实拿到的工具清单 | 只读本地会话记录、不连 DSH、不发消息；改完 preset 工具行并重启 DSH 后用它确认 `read`/`glob`/`grep` 是否真的在 |
 | `evaluate-memory-curator.mjs` / `test-memory-curator.mjs` | 本机存量只读模型评估与离线回归 | 前者调用配置的模型，后者仅用 fixture |
 | `console-ui-fixture.mjs` | 控制台离线预览桩服务（`npm run preview:console`） | 纯内存 mock，不读真实 `config.json` 或 `state/` |
 | `privacy-scan.mjs` | 发布前隐私与敏感信息扫描（`npm run privacy-scan`） | 提交或发布前必跑 |
@@ -69,5 +71,6 @@
 ## 运行数据与文档
 
 - `config.json`、`state/` 和日志由本地运行创建或维护，不要提交真实凭据、消息历史或令牌。
+- `state/dev-tasks/`、`state/dev-results/`、`state/dev-patches/`、`state/dev-logs/`、`state/dev-audit.jsonl`、`state/dev-worker.lock` 属于编程交接队列（见 `docs/guides/DEV_SUBSERVICE_QUEUE.md`）：清空它们等于丢弃未执行的编程任务与历史判定，重启前先确认没有待执行任务。
 - 文档索引只链接当前仓库实际维护的文档。
 - 新会话/代码代理先读 `AGENTS.md`；安全变更再读 `RULES.md` 与 `docs/guides/SECURITY_BASELINE.md`。

@@ -99,17 +99,22 @@ function yamlSingleQuote(s) {
 }
 
 // 由桥接托管的 MCP 条目 id：脚本对这些 id 拥有所有权，可安全地按 id 增删。
-const MANAGED_MCP_IDS = ['mcp-qq', 'mcp-snowluma', 'mcp-snowluma-host', 'mcp-web-search-safe', 'mcp-qq-memory'];
+const MANAGED_MCP_IDS = ['mcp-qq', 'mcp-snowluma', 'mcp-snowluma-host', 'mcp-web-search-safe', 'mcp-qq-memory', 'mcp-dev'];
+
+/** 桥接托管的 MCP server：id → serverName / 脚本 / 工具超时预算。 */
+const MCP_SERVERS = {
+  'mcp-qq': { serverName: 'qq', script: path.join(REPO_ROOT, 'src', 'mcp-qq.js'), toolCallTimeoutMs: 725000 },
+  'mcp-qq-memory': { serverName: 'qq-memory', script: path.join(REPO_ROOT, 'src', 'mcp-memory-safe.js'), toolCallTimeoutMs: 150000 },
+  // 编程交接：主会话只能用这几个工具把 plan 落成队列文件，
+  // 真正的改动与重启由独立 dev 子服务（src/dev-worker.js）执行。
+  'mcp-dev': { serverName: 'dev', script: path.join(REPO_ROOT, 'src', 'mcp-dev.js'), toolCallTimeoutMs: 60000 },
+};
 
 function mcpEntries() {
   const node = process.execPath;
-  const servers = {
-    'mcp-qq': { serverName: 'qq', script: path.join(REPO_ROOT, 'src', 'mcp-qq.js'), toolCallTimeoutMs: 725000 },
-    'mcp-qq-memory': { serverName: 'qq-memory', script: path.join(REPO_ROOT, 'src', 'mcp-memory-safe.js'), toolCallTimeoutMs: 150000 },
-  };
   let out = '# === qq-bridge MCP BEGIN ===\n';
   out += '# 由 scripts/setup-dsh.mjs 维护；这段区块会被整体替换，请勿手工编辑内部条目。\n';
-  for (const [id, s] of Object.entries(servers)) {
+  for (const [id, s] of Object.entries(MCP_SERVERS)) {
     out += `- insert:\n`;
     out += `    - id: ${id}\n`;
     out += `      name: '${LEGACY_MCP ? '@deepseek-ai/dsh-mcp-client' : 'qq-agent-presets/managed-mcp.mjs'}'\n`;
@@ -172,7 +177,7 @@ function patchCordis({ patchFile, original, text, removed }) {
   } finally {
     fs.rmSync(temporary, { force: true });
   }
-  log(`cordis.patch.yml: MCP 条目已同步（清理旧条目 ${removed} 条，写入 2 条；${LEGACY_MCP ? '旧版直连模式，无健康管理' : 'DSH MCP manager 纳管模式，已验证 DSH 0.2.2-rc.3；旧宿主请用 --legacy-mcp'}）`);
+  log(`cordis.patch.yml: MCP 条目已同步（清理旧条目 ${removed} 条，写入 ${Object.keys(MCP_SERVERS).length} 条：${Object.keys(MCP_SERVERS).join(' / ')}；${LEGACY_MCP ? '旧版直连模式，无健康管理' : 'DSH MCP manager 纳管模式，已验证 DSH 0.2.2-rc.3；旧宿主请用 --legacy-mcp'}）`);
 }
 
 /**

@@ -97,9 +97,9 @@
 
 - **单会话状态与序列投影（`src/dsh-client.js`）**：优先用新版 `session/state` 读取单个会话，仅确认旧宿主未导出此接口时才回退全量列表。冷会话 `active:false` 仍存在，`queue:null` 表示未装载而非空队列。历史、记忆整理、用量游标及停止队列均要求 `sequenced` 持久投影；`migration-required` 缓存只作提示，不能用来推断队列为空或历史已迁移。停止时读取队列失败仍尝试取消当前回合，并保留错误。
 - **主会话有界诊断（`src/dsh-diagnostics.js`）**：从主会话事件提取结构化工具错误、DSH 图片接纳计数及模型请求重试。重连从快照重建重试状态，回合/步骤边界和成功回复清理状态；重建会话不继承旧重试。WebUI 分别显示等待审批/回答、模型重试和桥接生命周期恢复，图片日志明确区分工具成功与 DSH 附件接纳。
-- **DSH MCP manager 纳管（`plugins/qq-agent-presets/managed-mcp.mjs` 与 `src/dsh-mcp-management.js`）**：仅把桥接的 `qq` 与 `qq-memory` 注册给 DSH 自身的 MCP manager，保留工具命名空间和调用超时。新安装脚本默认生成纳管条目，`--legacy-mcp` 保留旧直连模式，不覆盖其他 manager 配置。WebUI「系统运维 → 诊断与维护」共享一个按需建立的只读状态订阅，可显式探测（初始化、列工具并关闭临时连接）或定向重连选定服务，失败与超时不自动重试。
+- **DSH MCP manager 纳管（`plugins/qq-agent-presets/managed-mcp.mjs` 与 `src/dsh-mcp-management.js`）**：把桥接的 `qq`、`qq-memory` 与 `dev`（编程交接队列）注册给 DSH 自身的 MCP manager，保留工具命名空间和调用超时。新安装脚本默认生成纳管条目，`--legacy-mcp` 保留旧直连模式，不覆盖其他 manager 配置。WebUI「系统运维 → 诊断与维护」共享一个按需建立的只读状态订阅，可显式探测（初始化、列工具并关闭临时连接）或定向重连选定服务，失败与超时不自动重试。
 - **上下文压缩钩子（`plugins/qq-agent-presets/compaction-persona.mjs` 与 `dsh-host-modules.mjs`）**：仅覆盖宿主 `dsh-compaction-basic` 的 `summarize()` 摘要生成钩子，定位为「近期内容接续」而非永久档案——优先继承近期聊天、电脑/浏览冲浪、自主活动与未完事项，并提炼近期思考中的有效判断/已排除方向（避免压掉后重复思考），同时主动清洗更早已经结束的旧内容（更早记录与长期事实按需通过 QQ 历史或长期记忆工具回查），并用中性客观要点概括且剥离模型偶发输出的外层 `<compacted-summary>` 包裹标签，避免套娃及坏口癖原句跨压缩延续。`dsh-host-modules.mjs` 根据当前 DSH 宿主/CLI 运行入口动态加载同一模块树中的基础压缩引擎、流组装器和 `LlmError` 类（支持桌面版 `app.asar`），不从插件私有依赖猜测宿主版本；共享类身份保留图片卸载错误恢复并继承宿主模型切换前压缩保护，解析失败或实例分裂时 fail-closed 拒绝加载。`desktop-agent` 预设显式针对中文 token 密度校准压缩参数（`thresholdRatio: 0.65`、`headroomTokens: 16384`、`retainRatio: 0.04`、`maxTokens: 8192`）与工具结果剪枝兜底（`50000/20000/4000`，仅熔断异常超大返回，避免误截在读页面或触发双重缓存失效），避免因宿主英文 `4 chars/token` 启发式估算导致压后保留尾过肥。
-- **DSH 内置网页工具**：`desktop-agent` 预设加载 `@deepseek-ai/dsh-tool-web`，默认注册 `web_search` 与 `web_fetch`；`qq-tool-restrict.mjs` 不限制任何 DSH 或本机工具（仅核验 `mcp__qq__*` 与当前全局会话绑定）。它们调用当前 DSH profile 选择的 `ctx.web` 提供方（与桥接的 `webSearch` 模块分开，随附的 DSH `http` 抓取提供方不经过桥接 `safeFetch`）。
+- **DSH 内置网页工具**：`desktop-agent` 预设加载 `@deepseek-ai/dsh-tool-web`，默认注册 `web_search` 与 `web_fetch`；`qq-tool-restrict.mjs` 不限制任何 DSH 或本机工具（仅核验 `mcp__qq__*` 与当前全局会话绑定），写类工具在调用层的拒绝由 `main-tool-guard.mjs` 单独负责。它们调用当前 DSH profile 选择的 `ctx.web` 提供方（与桥接的 `webSearch` 模块分开，随附的 DSH `http` 抓取提供方不经过桥接 `safeFetch`）。
 - **电脑操作（`dsh-computer-use-win`）**：提供本机桌面操作与不抢焦点的后台浏览器通道（`browserLane` / `browserTab`）；前台键鼠操作支持用户按 Esc 中断。观察屏幕时看到 ChatGPT、DSH、qq-bridge 或开发窗口属于正常现象，提示词要求不关闭、停止或篡改这些底层程序，也不外发内部凭据（详见 [RULES.md](../../RULES.md)）。
 
 ### 2. 长期记忆、后台黑话/表情学习与商城表情
@@ -114,6 +114,13 @@
 - **分功能令牌与花费账本（`src/token-ledger.js` 与 `src/model-catalog.js`）**：将主会话、记忆整理、旧记忆回顾和后台学习的用量存入 `state/token-usage.sqlite`，缓存 `models.dev` 目录按服务商和模型匹配美元单价并冻结已入账金额；旧 JSONL 账本在单事务内一次性迁移。详见 [TOKEN_USAGE_CONSOLE.md](TOKEN_USAGE_CONSOLE.md)。
 - **可选明日方舟模块（`plugins/qq-agent-presets/maa-agent.mjs`）**：在存在本地安装记录（`state/maa-agent/install.json`）时注册 `maa_*` 游戏工具和原生 CLI 入口，按需调用独立虚拟环境的 Python 模块；作业执行、设备锁和战果记录由上游维护。详见 [MAA_AGENT.md](MAA_AGENT.md)。
 - **文件权限策略**：启动和配置保存不自动修改文件 ACL、不请求管理员提权；Windows 新建或原子替换的文件沿用父目录权限，支持 POSIX 文件模式的平台继续对相应新文件使用 `0600`。更新不重置既有磁盘权限或恢复继承，临时测试产物仍与生产 `state/` 分开。
+
+### 4. 编程交接：主会话写 plan，独立 dev 子服务执行
+
+- **能力分工（`plugins/qq-agent-presets/main-tool-guard.mjs`）**：主会话保留全部只读观察面（`read`/`read_image`/`glob`/`grep`、网页、QQ、记忆、computer-use），默认在 `tools.guard` 里拒绝 `write`/`edit`/`apply_patch`/`pwsh`/`bash` 的调用并给出指向 `mcp__dev__submit_plan` 的理由。读类工具来自 preset 自己挂载的 `tool-fs` / `tool-fs-search`：`@deepseek-ai/dsh-web-app` 会在宿主层禁用 `tool-fs` / `tool-fs-search` / `tool-pwsh` / `tool-jobs`，preset 不挂就一个读工具都没有（只剩 MCP 与 computer-use）。`tools.restrict` 只能遮蔽宿主继承的全局工具，preset 自挂的这份要靠 guard 拦，所以默认档位下这几个工具仍会出现在列表里、调用被拒。档位与名单来自 `devAgent.mainSession.{mode,denyTools}`（`read-only` 默认 / `workspace-write` 放开改文件但仍禁命令 / `full` 不裁剪），每次调用重新读配置，无需重启 DSH。这样做的原因是主会话改的是自己的 preset 与桥接代码，改坏后没有下一个回合自救；不是对号主的防御。
+- **队列（`src/dev-tasks.js`）**：任务与结果都是 `state/dev-tasks|dev-results/<id>.json`，唯一真源在文件系统——DSH 或桥接重启都不会丢已入队任务。写入走 `tmp + rename` 原子替换，`id` 统一校验字符集以防路径穿越，`dedupKey` 复用在途任务，`planMarkdown` 原样保存并在 `renderTaskPrompt` 中原样透传。
+- **写入前端**：主会话用 `src/mcp-dev.js` 的 `mcp__dev__*`（`submit_plan` / `list_tasks` / `task_result` / `preview_prompt` / `cancel_task` / `queue_status`）；控制台用 `/api/dev/*`（带 `x-agent-token` 的智能体调用一律 403，避免 AI 从控制台绕过子服务直接改代码）。两条通道共用同一个 `createTask()`。
+- **执行端（`src/dev-worker.js`）**：独立常驻进程，不 import 桥接或 DSH；桥接在 `startDevWorkerWatch()` 里 detached 拉起并每分钟确认存活，`state/dev-worker.lock` 保证单实例，`dev-worker.bat` 可手工前台运行。它直调本机 `opencode-cli.exe`（`run … --format json --session --auto`），采集 `git diff HEAD` 与 `.patch`、跑 `node --check`（动了 preset 再跑 `build-agent-preset-patches.mjs --check`），按改动是否命中运行时代码决定执行 `restart.bat`，随后按「桥接存活 → 经桥接确认 DSH 正常」做健康基线，最后用同一 opencode session 让子服务侧大模型给出最终判定；模型判定通过但基线未通过时一律改判失败，模型没给出可解析判定时退回基线（不自动算通过）。细节与排查见 [DEV_SUBSERVICE_QUEUE.md](DEV_SUBSERVICE_QUEUE.md)。
 
 ---
 
@@ -130,6 +137,7 @@
 - `src/decision-client.js` / `src/decision-service.js`：OpenCode Go/Console 与自定义端点的安全 System One HTTP 客户端、400/429 统一 5 次 1 小时兜底熔断器、角色卡 `SHA-256` 唤醒画像提炼缓存，以及群聊读空气、旧记忆粗筛和表情图预筛的 `dryRun` 匿名对照统计与 `state/decision-group-wake-dryrun.jsonl` 完整旁路轨迹记录编排。
 - `src/dsh-client.js` / `src/dsh-diagnostics.js` / `src/dsh-mcp-management.js` / `src/background-sessions.js`：DSH API/鉴权/事件流、主会话有界诊断、MCP manager 状态/探测/重连，以及后台分组会话调度。
 - `src/mcp-qq.js`：以 `mcp__qq__*` 注册 QQ 消息、合并转发、分级看图、表情、戳一戳、状态和主动休息工具。
+- `src/dev-tasks.js` / `src/mcp-dev.js` / `src/dev-worker.js`：编程交接队列的校验与原子落盘、`mcp__dev__*` 写入前端，以及直调本机 opencode 的独立执行/重启/判活子服务。
 - `src/mcp-memory-safe.js` / `src/a-memorix-gateway.js` / `src/a-memorix-readonly.js` / `src/memory-organizer.js`：A_Memorix 长期记忆工具、Gateway 客户端、WebUI 原始记录 SQLite 只读浏览与休息后每日独立整理。
 - `src/chat-learning.js` / `src/learning-api.js` / `src/learning-runner.js` / `src/sticker-memory.js` / `src/market-packs.js`：后台黑话/表情学习、商城表情包收录与整包分析、表情语义索引投影。
 - `src/media-normalize.js` / `src/media-detail.js` / `src/media-video.js` / `src/qq-image-references.js` / `src/qq-message-reference.js`：预览归一化、单图原图/裁剪读取、视频多帧 FFmpeg 抽帧拼图与消息/媒体定位引用。

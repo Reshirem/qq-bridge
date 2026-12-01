@@ -35,6 +35,8 @@ const tests = [
   // preset 挂了守卫、守卫的 restrict 名单覆盖全部已知本地工具、且执行期一律拒绝，
   // 防止绕过桥接与会话边界直接操作 QQ/主机。
   'test-preset-local-tools.mjs',
+  // 编程交接队列（主会话写 plan → 独立 dev 子服务执行）的纯函数回归。
+  'test-dev-tasks.mjs',
   // qq-agent-presets settings use the bundle entry id and exported Config schema.
   'test-qq-agent-presets-settings.mjs',
 ];

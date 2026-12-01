@@ -24,6 +24,7 @@
 | [guides/MEMORY_ARCHITECTURE.md](guides/MEMORY_ARCHITECTURE.md) | 长期记忆目标、MaiBot/A_Memorix 对齐、检索去重、`memory_replace` 合并与后台整理方案 |
 | [guides/CHAT_LEARNING.md](guides/CHAT_LEARNING.md) | 黑话记录、表情包后台学习、商城表情包收录、来源范围、资源限制与验证 |
 | [guides/MAA_AGENT.md](guides/MAA_AGENT.md) | 安装、验证或禁用可选的明日方舟游戏工具 |
+| [guides/DEV_SUBSERVICE_QUEUE.md](guides/DEV_SUBSERVICE_QUEUE.md) | 编程交接：主会话写 plan、独立 opencode 子服务执行/重启/判活的队列协议与健康基线 |
 | [guides/DSH_SETUP.md](guides/DSH_SETUP.md) | 桌面版与 Web 版安装、旧版迁移、原会话工具验收及可选模块入口 |
 | [../roles/README.md](../roles/README.md) | 人格卡格式与编辑说明 |
 | [guides/PROMPT_TUNING.md](guides/PROMPT_TUNING.md) | 模型提示词调优原则、反模式、长会话漂移归因与对话审计方法 |
@@ -41,6 +42,7 @@
 | 在新机器上部署 QQ 与 DSH | [完整启动流程](../README.md#完整启动流程从零开始) · [独立 QQ 依赖](guides/NTQQ_ATTENTION.md#新机器安装) |
 | 从旧工具名升级并保留角色会话 | [从旧版升级](guides/DSH_SETUP.md#从旧版升级) |
 | 安装或重装 DSH 侧配置 | [guides/DSH_SETUP.md](guides/DSH_SETUP.md) |
+| 让数字角色改项目代码（写 plan → 独立子服务执行） | [guides/DEV_SUBSERVICE_QUEUE.md](guides/DEV_SUBSERVICE_QUEUE.md) |
 | 修改安全边界或做安全审查 | [guides/SECURITY_BASELINE.md](guides/SECURITY_BASELINE.md) 和 [../RULES.md](../RULES.md) |
 | 核对仓库内某个目录或脚本的用途 | [FOLDER_MAP.md](FOLDER_MAP.md) |
 | 区分 fork 前原作者与后续新增功能，查看尚未验证的风险 | [guides/PROJECT_AUDIT.md](guides/PROJECT_AUDIT.md) |

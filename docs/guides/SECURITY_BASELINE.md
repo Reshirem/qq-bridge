@@ -1,10 +1,10 @@
-# 安全基线与威胁模型（qq-bridge）
+﻿# 安全基线与威胁模型（qq-bridge）
 
 > 本文把项目里**已经实现的**安全边界、**已知的**残余风险、以及**每次发布必须回归**的检查项集中到一处。与之配套的承诺性文档是 [../../RULES.md](../../RULES.md)（面向使用者的权限说明）；本文偏工程实现，供改动代码前后对照。
 >
 > 维护规则：任何改动如果改变了下面任一条目，**必须在同一个 PR 里更新本文**。
 >
-> 当前运行时只有一个全局 `desktop-agent` 会话。桥接通过 Windows 桌面 QQ 本地通道（`NativeQQ` + `openNativeReminders`）接收与发送消息，按需从桌面 QQ 原库查询正文，只把私聊、原生 @、已验证回复/引用、当前选中人格卡名称、配置关键词及发给当前账号的 QQ 戳一戳功能事件作为**不含正文的元数据提醒**。WebUI 可启动、提交任务或持久停止。每个活动回合可用 `agent_rest`（或 `qq_agent_rest`）结束当前模型回合，正常完成未调用时默认进入 30 分钟自运转待机；二者均不限制后续工具调用。用户在 DSH 对话中发消息、有效 QQ 提醒或 WebUI 任务可提前结束普通待机并唤醒一轮；异常中断或失败回合按指数退避（最高间隔 30 分钟）；睡眠（`sleeping`）与 WebUI 停止态（`stopped`）抑制自动提醒唤醒。全局主体拥有完整的 DSH 已注册工具（含 shell/文件/子代理/自装 MCP、`mcp__qq__*`、可选 `mcp__qq-memory__*`、内置网页工具与 `dsh-computer-use-win`）；`qq-tool-restrict.mjs` 只把 `mcp__qq__*` 绑定到当前全局会话，不限制其他工具，桥接 API 发送执行已知内部密钥/PEM 私钥外发检查、Markdown/乱码检查和审计（群聊支持 `@all`）；GUI 操作不经过这些 API 检查。逐 QQ DSH 映射、单会话令牌、SnowLuma/OneBot 支持与旧控制入口已移除。
+> 当前运行时只有一个全局 `desktop-agent` 会话。桥接通过 Windows 桌面 QQ 本地通道（`NativeQQ` + `openNativeReminders`）接收与发送消息，按需从桌面 QQ 原库查询正文，只把私聊、原生 @、已验证回复/引用、当前选中人格卡名称、配置关键词及发给当前账号的 QQ 戳一戳功能事件作为**不含正文的元数据提醒**。WebUI 可启动、提交任务或持久停止。每个活动回合可用 `agent_rest`（或 `qq_agent_rest`）结束当前模型回合，正常完成未调用时默认进入 30 分钟自运转待机；二者均不限制后续工具调用。用户在 DSH 对话中发消息、有效 QQ 提醒或 WebUI 任务可提前结束普通待机并唤醒一轮；异常中断或失败回合按指数退避（最高间隔 30 分钟）；睡眠（`sleeping`）与 WebUI 停止态（`stopped`）抑制自动提醒唤醒。全局主体拥有完整的 DSH 已注册只读与观察工具（`read`/`read_image`/`glob`/`grep`、子代理、自装 MCP、`mcp__qq__*`、可选 `mcp__qq-memory__*`、内置网页工具与 `dsh-computer-use-win`），写类工具（`write`/`edit`/`apply_patch`/`pwsh`/`bash`）默认在调用层被拒并移交独立 dev 子服务；`qq-tool-restrict.mjs` 只把 `mcp__qq__*` 绑定到当前全局会话，`main-tool-guard.mjs` 负责上述能力分工，桥接 API 发送执行已知内部密钥/PEM 私钥外发检查、Markdown/乱码检查和审计（群聊支持 `@all`）；GUI 操作不经过这些 API 检查。逐 QQ DSH 映射、单会话令牌、SnowLuma/OneBot 支持与旧控制入口已移除。
 
 ---
 
@@ -25,6 +25,7 @@
 - **产品本质定位**：`qq-bridge` 是运行在用户个人 Windows 电脑上的长期数字伴侣，而非面向多租户或公网开放的企业平台。
 - **硬边界只守真正高价值防线**：控制台回环/`consoleToken`/`Host`/`Origin`/CSRF、agent 管理路由隔离、后台批处理任务工具隔离、唤醒提示不注入 QQ 原文、已知内部密钥与 PEM 私钥防外发、配置文件/账本防损坏，以及协议与防炸栈上限（如 Markdown/`\uFFFD` 校验、媒体像素/时长上限）。
 - **拒绝重复「防自己」**：不要用代码层的硬禁止去重复限制提示词与人格卡已承担的行为边界（如主会话全量禁用本机/DSH 工具、聊天关键词/路径启发式正则误杀、内网/Fake-IP 封锁，或对用户显式配置再加隐藏二次开关）。
+- **编排而非禁止**：主会话在调用层拒绝 `write`/`edit`/`apply_patch`/`pwsh`/`bash` 属于号主显式要求的「能力分工」（改代码/重启交给独立 dev 子服务，避免改坏自己后无人自救），不是对号主的防御：档位在 `devAgent.mainSession.mode`（`read-only` 默认 / `workspace-write` / `full`），也可用 `denyTools` 显式覆盖；关闭 `devAgent.enabled` 只停子服务与队列消费，主会话仍强制保持 `read-only`，不会因关开关放开写权限；只做执行前的显式拒绝（工具仍留在列表里以保持提示词前缀稳定，`tools.guard` 挡下调用），不叠加二次确认、黑名单正则或持久锁。
 - **局部异常优先降级而非连坐死锁**：除影响数据完整性或外部依赖本身的事务性错误外，单条事件或辅助步骤的局部异常优先记录告警并降级放行，避免「宁可全部卡死也不放过一条」导致每日记忆整理等后续队列连环阻塞。
 
 ---
@@ -48,7 +49,9 @@
 
 | 机制 | 位置 | 行为 |
 | --- | --- | --- |
-| 主会话工具会话绑定 | `plugins/qq-agent-presets/qq-tool-restrict.mjs`（唯一权威实现） | 主 `desktop-agent` 预设工具完全开放：不调用 `tools.restrict()` 隐藏工具，也不注册 `tools.guard()` 拦截 shell、通用文件、子代理、用户自装 MCP、`mcp__wincu__*`、DSH 原生 `web_search` / `web_fetch`、`mcp__qq__*`、`mcp__qq-memory__*` 或可选 `maa_*` 工具。`qq-tool-restrict.mjs` 仅保留 `tools/pre-execute` 钩子校验 `mcp__qq__*` 的调用方 `exec.agent.id === state.sessionId`，防止其他无关 DSH 会话借用 QQ 工具凭据 |
+| 主会话工具会话绑定 | `plugins/qq-agent-presets/qq-tool-restrict.mjs`（唯一权威实现） | `qq-tool-restrict.mjs` 仅保留 `tools/pre-execute` 钩子校验 `mcp__qq__*` 的调用方 `exec.agent.id === state.sessionId`，防止其他无关 DSH 会话借用 QQ 工具凭据；它不调用 `tools.restrict()`，不隐藏任何工具 |
+| 主会话编程能力分工 | `plugins/qq-agent-presets/main-tool-guard.mjs` | 按 `devAgent.mainSession.mode`（`read-only` 默认隐藏 `write`/`edit`/`apply_patch`/`pwsh`/`bash`；`workspace-write` 只隐藏 `pwsh`/`bash`；`full` 不裁剪，`denyTools` 可覆盖；`devAgent.enabled=false` 时强制按 `read-only`）在 `tools.guard` 对写类工具的调用给出指向 `mcp__dev__submit_plan` 的拒绝理由；`tools.restrict` 只能遮蔽宿主继承的全局工具，preset 自挂的工具行由 guard 兜底。只读工具（`read`/`read_image`/`glob`/`grep`，来自 preset 自挂的 `tool-fs` / `tool-fs-search`）、网页、QQ、记忆、computer-use 与子代理均保留；档位与名单每次调用重新读配置 |
+| 编程交接队列 | `src/dev-tasks.js`、`src/mcp-dev.js`、`src/dev-worker.js`、`/api/dev/*` | `id` 统一校验字符集（防路径穿越），`planMarkdown` 限 64 KB、在途任务限 20 条，写入用 `tmp + rename` 原子替换；`/api/dev/*` 一律控制台专用（带 `x-agent-token` 的调用 403），AI 只能经 `mcp__dev__*` 提交 plan，不能从控制台直接改代码；执行端为不依赖 DSH/桥接的独立进程，重启后按「桥接存活 → 经桥接确认 DSH 正常」做健康基线，模型判定与基线冲突时以基线为准 |
 | 后台黑话/表情学习与商城整包分析工具面 | `background-tools.mjs`、`src/learning-tool-guard.mjs`、`src/mcp-learning-images.js` | 允许在主角色未读取消息时分析有界的新消息批次或管理员收录的商城表情包。Host `chat-learning` / `market-analysis` preset 与隔离 headless 回退均只暴露本批图片工具 `learning_images`；桥接通过控制台鉴权和执行会话 ID 查找内存中的图片批次，批次结束即解绑。模型输出仅作为结构化数据校验：黑话证据须来自本批原文（仅归一化大小写、NFKC 与空白，不改写证据原文），图片编号须来自本批清单。不能向 QQ 发消息或控制主会话 |
 | 旧记忆回顾 | `src/memory-curator.js`、`plugins/qq-agent-presets/memory-curator.mjs`、`curator-tool-guard.mjs` | 模型只接收同来源候选原文，Host 和 headless 均禁止执行工具。桥接核对原文版本，经 Gateway 保存可撤销的派生记录（含明确二选一淘汰与控制台一键还原）；回顾控制仅限鉴权控制台。 |
 | 桥接侧决策预筛与唤醒画像提炼 | `src/decision-client.js`、`src/decision-service.js` | 仅在控制台显式启用时工作并强制故障放行；P1 强召唤绝不经此过滤，主会话唤醒提示仍不含正文，角色画像提炼走无工具 OpenAI HTTP 直连并发送真实客户端头（`qq-bridge/1.0`，绝不伪装外部客户端）；System One `choice` 响应做严格白名单校验（HTTP `200` 缺字段视为策略拦截而非放行），`state/decision-metrics.json` 仅存匿名计数不含聊天正文或密钥；仅当 `groupWake.dryRun: true` 时在 `state/decision-group-wake-dryrun.jsonl`（滚动上限 500 条、`mode: 0o600`）落盘经脱敏且不含原始图片 Base64 的完整旁路对照轨迹，`dryRun: false` 时禁止写入正文 |
@@ -153,9 +156,10 @@
 | R2 | **本地配置与 `state/` 里的令牌是明文** | Windows 使用实际父目录权限，不再自动收紧 ACL；支持 POSIX 文件模式的平台继续对相应新文件使用 `0600` | 自动 ACL 策略已按用户要求移除；凭据库/DPAPI 尚未覆盖通用配置，如未来提出该需求应单独评估恢复流程 |
 | R3 | **远程停止不是原子的** | 清空待处理队列后请求取消当前回合，已执行的工具副作用无法回滚 | DSH 协议没有事务语义 |
 | R4 | **内存待投递提醒队列在关闭后由提醒库恢复** | 未发出 DSH 的内存提醒队列与已读 `seq → messageId` 映射在进程退出后清空；各账号待阅读提醒的位置、投递进度与确认状态持久保存在 `state/ntqq-reminders-<account>.sqlite`，重连及启动时按原生水位恢复 | 聊天正文、媒体与好友历史始终按需直读桌面 QQ 原库，不额外落盘复制正文 |
-| R5 | **预设提示词警告是非阻断的** | 固定前缀模块允许管理员自由编辑或关闭，缺少关键变量时仅提醒；主 `desktop-agent` 已完全开放 DSH 与本机工具 | 能改 preset 的人本来就是本机管理员，真正的硬边界在 `mcp__qq__*` 会话绑定（`qq-tool-restrict.mjs`）、桥接路由白名单与后台任务工具守卫 |
+| R5 | **预设提示词警告是非阻断的** | 固定前缀模块允许管理员自由编辑或关闭，缺少关键变量时仅提醒；主 `desktop-agent` 的写类工具拦截由 `devAgent.mainSession.{mode,denyTools}` 决定（`denyTools` 清空即完全放开），但 `devAgent.enabled=false` 时强制按 `read-only` 兜底 | 能改 preset 的人本来就是本机管理员，真正的硬边界在 `mcp__qq__*` 会话绑定（`qq-tool-restrict.mjs`）、桥接路由白名单、`/api/dev/*` 控制台专用与后台任务工具守卫 |
+| R9 | **dev 子服务以本机用户身份执行 opencode 改动** | 队列任务由主会话/控制台写入，`/api/dev/*` 只给控制台；子服务的权限就是当前 Windows 用户的权限（`--auto` 只是免交互确认，不放宽权限） | 主会话能提交的 plan 与号主自己敲命令等价；`state/dev-patches/<id>.patch` 保留每次改动便于回滚，`devAgent.rollback.auto` 可按需打开 |
 | R6 | **`self-test.js` 只证明链路通** | 不做安全断言 | 它是连通性探针，不是回归套件（离线回归由 `node scripts/test-audit.mjs` 运行） |
-| R7 | **单人维护、无外部安全审计** | 有 53 个脚本的离线回归套件 + 本文档 + 隐私扫描 | 目前没有已安排的外部/对抗式复审日期 |
+| R7 | **单人维护、无外部安全审计** | 有 55 个脚本的离线回归套件 + 本文档 + 隐私扫描 | 目前没有已安排的外部/对抗式复审日期 |
 | R8 | **现有文件可能保留旧版或手动设置的 ACL**（见 §2.6） | 自动收紧已移除，但更新不重置磁盘权限；写入失败仍按正常文件系统错误报告 | 自动恢复继承会改变用户既有授权，因此不随代码更新执行 |
 
 ---

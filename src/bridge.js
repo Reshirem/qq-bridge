@@ -45,6 +45,8 @@ const QQ_HISTORY_TEXT_MAX_CHARS = 1000;
 const QQ_HISTORY_TAIL_MAX_CHARS = 200;
 const QQ_MESSAGE_DETAIL_MAX_CHARS = 4000;
 import { classifyIncomingWake, isDirectWakeReason, isPokeToSelf, reminderEnabled } from './autonomy-policy.js';
+import { cancelTask, createTask, listTasks, normalizeModelId, normalizeVariant, readResult, readTask, renderTaskPrompt } from './dev-tasks.js';
+import { DEFAULT_DEV_MODEL, listOpencodeModels, parseModelSpec, resolveOpencodeCli } from './dev-models.js';
 import { findQQMessageReference, parseQQMessageReference } from './qq-message-reference.js';
 import { compactModelMessage, describeAge, fitQQReadPayloadToByteBudget } from './qq-model-view.js';
 import { safeFetchBuffer, looksLikeImageBuffer } from './safe-fetch.js';
@@ -3415,6 +3417,48 @@ async function main() {
     setInterval(checkDsh, 5000);
   }
 
+  // ── 编程交接：确保独立 dev 子服务常驻 ────────────────────────────────────────
+  // 子服务必须能脱离本进程独立存活：它负责重启桥接本身，若挂在桥接进程树里就会
+  // 在重启时把自己一起带走。因此用 detached + 自己的单实例锁（state/dev-worker.lock）
+  // 启动，并每分钟确认一次；子服务自己的锁保证多条启动路径不会起出一堆 worker。
+  function startDevWorkerWatch() {
+    const devCfg = cfg.devAgent && typeof cfg.devAgent === 'object' ? cfg.devAgent : {};
+    if (devCfg.enabled === false) {
+      log('编程交接已禁用（config.json devAgent.enabled=false），不启动 dev 子服务');
+      return;
+    }
+    if (devCfg.worker?.autoStart === false) {
+      log('dev 子服务自动启动已关闭（devAgent.worker.autoStart=false）');
+      return;
+    }
+    const workerScript = path.join(ROOT, 'src', 'dev-worker.js');
+    const lockFile = path.join(ROOT, 'state', 'dev-worker.lock');
+    const ensure = () => {
+      try {
+        const lock = readJsonSafe(lockFile, null);
+        const pid = Number(lock?.pid);
+        if (Number.isInteger(pid) && pid > 0) {
+          try { process.kill(pid, 0); return; } catch {}
+        }
+      } catch {}
+      try {
+        const child = spawn(process.execPath, [workerScript], {
+          cwd: ROOT,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.unref();
+        log(`已启动独立 dev 子服务（pid ${child.pid}）`);
+      } catch (error) {
+        log(`启动 dev 子服务失败：${error?.message ?? error}`);
+      }
+    };
+    ensure();
+    const timer = setInterval(ensure, 60000);
+    timer.unref?.();
+  }
+
   // ── 本地控制台（独立 Web 面板，不依赖 DSH WebUI） ───────────────────────────
   // 模式/角色/静默状态都存 state/*.json，桥接即时感知；此服务只读写这些文件。
 
@@ -3802,6 +3846,162 @@ async function main() {
             res.end(fs.readFileSync(path.join(ROOT, 'public', 'console.html'), 'utf8'));
           } catch {
             res.end('控制台页面缺失：qq-bridge/public/console.html');
+          }
+          return;
+        }
+        // === 编程交接队列（dev 子服务）===
+        // 主会话通过 mcp__dev__* 写入 state/dev-tasks；这里给控制台一个同源观测/操作入口。
+        // 带 x-agent-token 的智能体调用到不了这里（上面的 agentAllowed 白名单不含 /api/dev/），
+        // 于是「AI 只能提 plan，真正改代码与重启只能由独立子服务执行」这条边界不会被控制台绕过。
+        if (url.pathname.startsWith('/api/dev/')) {
+          const devCfg = cfg.devAgent && typeof cfg.devAgent === 'object' ? cfg.devAgent : {};
+          const workerLockFile = path.join(ROOT, 'state', 'dev-worker.lock');
+          const readWorker = () => {
+            const lock = readJsonSafe(workerLockFile, null);
+            const pid = Number(lock?.pid);
+            let alive = false;
+            if (Number.isInteger(pid) && pid > 0) {
+              try { process.kill(pid, 0); alive = true; } catch {}
+            }
+            return lock ? { pid: lock.pid ?? null, startedAt: lock.startedAt ?? null, heartbeatAt: lock.heartbeatAt ?? null, alive } : null;
+          };
+          try {
+            // 可选模型目录：只读本机 opencode CLI 的输出，不写任何东西。
+            if (req.method === 'GET' && url.pathname === '/api/dev/models') {
+              const cli = resolveOpencodeCli(String(devCfg.worker?.opencodeCli ?? ''));
+              // 默认走 60 秒缓存（每次开页面都起一个 opencode 子进程没必要）；?refresh=1 绕过缓存。
+              const listing = await listOpencodeModels({
+                cli,
+                cacheMs: url.searchParams.get('refresh') ? 0 : 60_000,
+              });
+              sendJson({
+                ok: true,
+                cli: listing.cli,
+                selected: String(devCfg.worker?.model ?? '') || DEFAULT_DEV_MODEL,
+                selectedVariant: String(devCfg.worker?.variant ?? ''),
+                defaultModel: DEFAULT_DEV_MODEL,
+                // 每项形如 { id, provider, model, variants:[{id,effort}] }；
+                // variants 由 dev-models 逐字段白名单提取，不含 provider 的 settings/apiKey。
+                models: listing.models,
+                variantsAvailable: listing.variantsAvailable,
+                variantError: listing.variantError || undefined,
+                error: listing.error || undefined,
+              });
+              return;
+            }
+            // 模型选择：写回 config.json 的 devAgent.worker.model；子服务每轮重新读配置，
+            // 所以保存后下一条任务就用新模型，不需要重启 bridge 或 worker。
+            if (req.method === 'POST' && url.pathname === '/api/dev/settings') {
+              const body = await readBody();
+              let model;
+              let variant;
+              try {
+                // 手填框允许直接粘 `provider/model#high`：拆开存，前端两个下拉各管一段。
+                const spec = parseModelSpec(body?.model);
+                model = normalizeModelId(spec.model);
+                // 模型串里自带的 #档 优先（那是用户当场写的），否则用下拉框传的 variant。
+                variant = normalizeVariant(spec.variant || body?.variant);
+              } catch (error) { sendJson({ ok: false, error: error?.message ?? '模型或思考档无效' }, 400); return; }
+              const configFile = path.join(ROOT, 'config.json');
+              // fail-fast：配置损坏时直接 500，绝不回写。
+              const file = readConfigObject(configFile);
+              file.devAgent = { ...(file.devAgent ?? {}) };
+              file.devAgent.worker = { ...(file.devAgent.worker ?? {}), model, variant };
+              atomicWriteConfigJson(configFile, file);
+              cfg.devAgent = { ...(cfg.devAgent ?? {}), worker: { ...(cfg.devAgent?.worker ?? {}), model, variant } };
+              log(`控制台：dev 子服务模型已设为 ${model || '（opencode 默认）'}${variant ? `#${variant}` : ''}（下一条任务生效）`);
+              sendJson({ ok: true, model: model || '', variant: variant || '', effective: model || DEFAULT_DEV_MODEL });
+              return;
+            }
+            if (req.method === 'GET' && url.pathname === '/api/dev/status') {
+              const tasks = listTasks(ROOT, { limit: 200 });
+              const counts = { pending: 0, running: 0, done: 0, failed: 0, cancelled: 0 };
+              for (const task of tasks) counts[task.status] = (counts[task.status] ?? 0) + 1;
+              sendJson({
+                ok: true,
+                enabled: devCfg.enabled !== false,
+                worker: readWorker(),
+                model: String(devCfg.worker?.model ?? '') || DEFAULT_DEV_MODEL,
+                variant: String(devCfg.worker?.variant ?? ''),
+                counts,
+                total: tasks.length,
+                latest: tasks[0] ? { id: tasks[0].id, title: tasks[0].title, status: tasks[0].status, createdAt: tasks[0].createdAt } : null,
+              });
+              return;
+            }
+            if (req.method === 'GET' && url.pathname === '/api/dev/tasks') {
+              const status = String(url.searchParams.get('status') ?? '').trim();
+              const limit = Number(url.searchParams.get('limit') ?? 20);
+              const tasks = listTasks(ROOT, {
+                ...(status ? { status } : {}),
+                limit: Number.isFinite(limit) ? limit : 20,
+              });
+              sendJson({
+                ok: true,
+                worker: readWorker(),
+                tasks: tasks.map((task) => {
+                  const result = readResult(ROOT, task.id);
+                  return {
+                    id: task.id,
+                    title: task.title,
+                    status: task.status,
+                    priority: task.priority,
+                    attempts: task.attempts ?? 0,
+                    createdAt: task.createdAt,
+                    startedAt: task.startedAt ?? null,
+                    finishedAt: task.finishedAt ?? null,
+                    error: task.error ?? null,
+                    ...(result ? {
+                      passed: result.verdict?.passed ?? null,
+                      verdictSource: result.verdict?.source ?? null,
+                      summary: result.verdict?.summary ?? null,
+                      changedFiles: result.changes?.files ?? [],
+                      restarted: result.restart?.performed ?? false,
+                      healthOk: result.health?.ok ?? null,
+                    } : {}),
+                  };
+                }),
+              });
+              return;
+            }
+            if (req.method === 'GET' && url.pathname === '/api/dev/task') {
+              const id = String(url.searchParams.get('id') ?? '').trim();
+              const task = readTask(ROOT, id);
+              if (!task) { sendJson({ ok: false, error: `找不到任务 ${id}` }, 404); return; }
+              const includeLogs = url.searchParams.get('logs') !== 'false';
+              const result = readResult(ROOT, id);
+              sendJson({
+                ok: true,
+                task,
+                prompt: renderTaskPrompt(task),
+                result: result ? {
+                  ...result,
+                  logs: includeLogs ? String(result.logs ?? '').slice(-8000) : undefined,
+                  thought: includeLogs ? String(result.thought ?? '').slice(-8000) : undefined,
+                } : null,
+              });
+              return;
+            }
+            if (req.method === 'POST' && url.pathname === '/api/dev/task') {
+              const body = await readBody();
+              if (devCfg.enabled === false) { sendJson({ ok: false, error: '编程交接已禁用（config.json devAgent.enabled=false）' }, 409); return; }
+              const { task, created, duplicateOf } = createTask(ROOT, { ...body, createdBy: 'console' });
+              sendJson({ ok: true, created, duplicateOf: duplicateOf ?? null, task });
+              return;
+            }
+            if (req.method === 'POST' && url.pathname === '/api/dev/task/cancel') {
+              const body = await readBody();
+              const outcome = cancelTask(ROOT, String(body?.id ?? '').trim());
+              if (!outcome.ok) { sendJson({ ok: false, error: outcome.error }, 409); return; }
+              sendJson({ ok: true, task: outcome.task });
+              return;
+            }
+            sendJson({ ok: false, error: '未知的 dev 接口' }, 404);
+          } catch (error) {
+            // 任务校验失败（缺 plan、超长、id 非法）属于请求问题，回 400 便于控制台直接看到原因。
+            const message = error?.message ?? String(error);
+            const invalid = /planMarkdown|prompt 超过|title 超过|任务 id|上限|未知的/.test(message);
+            sendJson({ ok: false, error: message }, invalid ? 400 : 500);
           }
           return;
         }
@@ -11584,6 +11784,7 @@ async function main() {
   armDesktopAgentRecoveryTimer();
   startDshWatch();
   startConsoleServer();
+  startDevWorkerWatch();
 
   const curatorTimer = setInterval(scheduleCurator, 300_000);
   curatorTimer.unref?.();

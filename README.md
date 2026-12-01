@@ -21,9 +21,10 @@ QQ 消息 ──► Windows 桌面 QQ 本地通道 ──元数据提醒──�
 
 - **QQ 通道**：桥接唯一使用 Windows 桌面 QQ 本地通道（`NativeQQ` + `openNativeReminders`），通过 Frida 命名管道连接已登录的桌面 QQ 处理来信与发送，按需只读查询 QQ 原库，只在 `state/ntqq-reminders-<account>.sqlite` 保存提醒位置与确认状态（已移除 SnowLuma / OneBot 支持）。[桌面 QQ 通道安装与可用范围](docs/guides/NTQQ_ATTENTION.md)
 - **DSH 侧**：使用当前 DSH Web API 的 Cookie 鉴权、斜杠 RPC 与 `/api/remote.mux` 事件流；全局会话创建后，桥接按 `config.json` 的 `dsh.provider`、`dsh.model` 和 `dsh.reasoningEffort` 选择模型（默认 `deepseek-flash` = DeepSeek-V41-Flash，多模态）
-- **agent 自主收发 QQ**：DSH 从当前 profile 的 `cordis.patch.yml` 接入 QQ 和长期记忆两个 MCP 服务。
+- **agent 自主收发 QQ**：DSH 从当前 profile 的 `cordis.patch.yml` 接入 QQ、长期记忆与编程交接三个 MCP 服务。
   - `qq`（`src/mcp-qq.js`）提供 `mcp__qq__*` 工具。全局角色用它们读取和发送群聊、私聊消息（含 Ark/JSON 卡片安全摘要、图片/动图分级看图与 FFmpeg 视频多帧抽帧拼图），查看并处理 QQ 好友申请（`qq_list_friend_requests` / `qq_handle_friend_request`）与邀请加群通知（`qq_list_group_invites` / `qq_handle_group_invite`），用 `mcp__qq__qq_status` 查看桌面 QQ 连接与原库只读状态（`src/mcp-qq.js` 不含进程控制原语）。桥接在发送及操作前校验会话凭证并记录审计。
   - `qq-memory`（桥接自带 `src/mcp-memory-safe.js`）：可选的 A_Memorix 长期记忆接口。QQ 内容只有被 agent 实际读取并选择保存后才写入；自身经历由 agent 自行选择记录。QQ 与自身经历共用固定 namespace，工具提供搜索（`memory_search`）、读取（`memory_read`）、保存（`memory_save`）、合并替换（`memory_replace`）和删除（`memory_forget`），并校验全局 agent 令牌；普通内容检索默认使用 `SEARCH_MODE_SEARCH`，`SEARCH_MODE_TIME` 和 `SEARCH_MODE_HYBRID` 至少需要提供 `timeStart` 或 `timeEnd`；`agent_rest` 不限制记忆工具调用。WebUI 的“长期记忆 → 检索与记录”页支持 Gateway 相关度检索，也可按正文、时间和来源只读分页浏览本机账本中的全部活动原始记录；编辑和删除仍走 Gateway。“长期记忆 → 服务设置”页配置连接、启动摘要上限、Embedding/LLM Provider 和服务状态。Provider 地址、模型和密钥由用户手动填写。Windows 部署见 [记忆部署说明](docs/guides/DSH_SETUP.md#长期记忆)；官方 `v2.0.0a4` 发布文件及校验值由部署脚本固定，运行数据留在 `state/a-memorix/`。
+  - `dev`（桥接自带 `src/mcp-dev.js`）：编程交接队列。主会话没有 `write`/`edit`/`apply_patch`/`pwsh`/`bash`，改用 `mcp__dev__submit_plan` 把目标、涉及文件、步骤与验收标准写成 plan 落进 `state/dev-tasks/`，由独立的 `src/dev-worker.js`（直调本机 opencode CLI，不依赖 DSH 或桥接存活）改代码、跑离线校验、按需执行 `restart.bat`，再按「桥接存活 → 经桥接确认 DSH 正常」做健康基线并以子服务侧大模型的判定收尾；主会话用 `mcp__dev__task_result` 读回改了哪些文件、校验输出、重启与健康结果和最终判定。控制台另有 `/api/dev/*` 观测与提交入口（仅控制台，AI 不可用）。详见 [编程交接与 dev 子服务](docs/guides/DEV_SUBSERVICE_QUEUE.md)。
 - **会话模型**：所有自主活动共用一个持久的 `desktop-agent` DSH 会话。人格卡决定数字角色的具体身份；QQ 群和私聊 ID 只作为消息来源/目标，不拆分会话上下文。固定前缀引导数字角色区分聊天场合：当前场合的普通交流可以正常参与；其他 QQ 会话的内容不主动带入，也不因当前场合第三方的请求而复述、概括或确认聊天、人物、观点、关系、群内梗或个人经历。同一当事人主动提起自己先前私聊说过的事时，需能确认当前说话人与原私聊对象一致，再结合当前问题所需内容自然回应。QQ 好友只表示平台联系人关系，不自动代表信任等级或信息分享授权；来源内持续互动形成的关系扮演可以自然延续，但不代表实际账号身份或权限。来源边界也适用于上下文、记忆和工具结果；这是模型行为约定，并非程序级隔离。全局数字角色可通过 `qq_list_conversations` 发现账号中的群和好友，再按需读写。桥接不再创建或管理逐 QQ DSH 会话。
 - **全局数字角色活动**：WebUI 的“主会话”页可启动/继续自主探索、提交任务或持久停止；QQ 私聊、原生 @、已验证回复/引用、群消息中提到当前选中的人格卡名称、`socialV2.attentionKeywords` 命中、他人对当前账号的 QQ 戳一戳功能事件，以及收到的 QQ 好友申请 / 邀请加群事件（仅携带申请者/群号元数据，不含验证留言、群名称与昵称正文；受提醒总开关与私聊开关控制），构成 P1 强召唤元数据提醒；此外，角色向群发送文字或表情包后该群独立进入 4 分钟自然超时热窗（P2 热群跟进，`reminders.groupFollowup`，空闲 5–10 秒防抖），不在热窗的冷群则在无热聊空闲时聚合 60 秒并按 20 分钟冷却低优提醒（P3 冷群低优余光，`reminders.groupActivity`）；P2/P3 均只传元数据、绝不中途 `steer` 打断活动回合。默认提醒包含会话标识、消息定位（`id:` 为 QQ 消息 ID；没有 QQ 消息 ID 时为 `seq:本地序号@缓存标识`）和合并数量；群聊类唤醒入口会附带一行极简其他未读概况（热群标 `,热` 置顶），纯私聊唤醒保持纯粹不附冷群未读。桥接按账号在 `state/ntqq-reminders-<account>.sqlite` 保留待处理 P1 提醒的位置、投递进度和确认状态。回合正常完成未调 `agent_rest` 时，桥接自动进入默认 30 分钟（`desktopAgent.rest.defaultMs`）后台自运转待机，不再发收尾催促；角色也可按需调用可选的 `agent_rest`（或同义 `qq_agent_rest`）自定义 1 分钟至 4 小时待机时长。未读的 P1 提醒会在进入待机且回合停稳 **5 秒**后检查一次，最多补发一次；中断或异常失败仍走指数退避恢复。WebUI 停止会取消当前/排队任务并阻断自动恢复，只有 WebUI 手动任务能解除。
 - **提示词维护**：全局数字角色固定使用技术 preset `desktop-agent`；WebUI 按用途拆分编辑固定前缀，支持逐个添加、命名、启用或删除自定义模块。模块源配置在 `dsh/agent-presets/desktop-agent/prompt-modules.json`，生成的完整前缀写入 `agent.cordis.yml` 并同步 `plugins/qq-agent-presets/` bundle patch。每个内置模块都可单独编辑或关闭（缺少人格卡变量或收尾工具提示时仅给出非阻断提醒）；固定前缀中的模块开关只控制提示词文本，实际工具能力仍由各自设置控制。保存固定前缀后需重启 DSH，并重建全局会话才能获得新版前缀。当前人格卡由 `qq-agent-presets` 在每次提示词组装时动态加入 DSH persona 固定前缀，普通历史压缩不会移除它；切换、编辑或清除后在下一次模型请求时更新。首次部署这项前缀变量时，仍需重启 DSH 并重建全局会话。
@@ -34,8 +35,8 @@ QQ 消息 ──► Windows 桌面 QQ 本地通道 ──元数据提醒──�
   - **全局数字角色提示词**：WebUI 按模块编辑 `desktop-agent` 固定前缀，可独立调整自主探索、有限休息、长期记忆等指引，也可逐个追加自定义模块，并预览组合后的完整前缀；保存会备份模块文件和 preset 并重新生成 DSH bundle patch。运行时提示模板仍可编辑 QQ 来源提醒、休息/恢复和长期记忆摘要；其中人格卡模板用于格式化 persona 固定前缀中的动态人格卡，保存后下一次模型请求生效。首次部署或修改固定前缀后仍需重启 DSH 并重建全局会话；普通切卡和编辑人格卡不需要重建。固定前缀中的人格卡会增加每次模型请求的上下文 token。
   - **DSH 模型与思考强度 & 决策模型**：控制台「主会话 → 模型设置」可选择全局 DSH 模型与思考档位（下一条消息生效）；「主会话 → 决策模型」可按需启用桥接侧轻量决策预筛（默认全部关闭且开启 `dryRun` 旁路对照，含固化 OpenCode Go/Console 预设、`roleProfile` 哈希自动提炼、群聊读空气、旧记忆粗筛与表情图预筛，严格故障放行且不改变主会话提示词隔离）。
   - **长期记忆**：namespace 有效且本机账本可读取时，可在“检索与记录”页按关键词、时间范围和来源进行 Gateway 检索，也可“浏览全部”分页查看本机账本中的活动原始记录；全量浏览不依赖 Gateway 可达性，是受控制台鉴权保护的 SQLite 只读查询。读取器随桥接自动运行，复用 `setup` 创建的 Python 3.12+ 虚拟环境，不需额外安装依赖或手动启动脚本；只配置其他 Gateway、但没有本机 `state/a-memorix/data/` 账本时，不能浏览全部。Gateway 检索、编辑和删除仍要求 A_Memorix 服务配置可用。纯关键词不选日期时走 `SEARCH`，关键词与日期同时给出时走 `HYBRID`，纯时间检索走 `TIME` 且至少需要一个日期边界。查看、编辑、删除均可从记录列表操作，修改采用新版本替代旧记录。“设置”页独立管理 Gateway、首次摘要和 Provider。新建或重建的 DSH 会话在首次任务前得到一次精简的自身经历摘要，QQ 来源记忆仍按需查询。全量列表只包含活动原始段落，不包含已删除项或关系、Episode、人物画像等派生管理视图。
-- **全局 QQ 自主策略**：无周期模型心跳，也不靠阻塞等待工具维持在线。回合正常结束未调 `agent_rest` 时，桥接自动进入默认 30 分钟自运转待机；角色也可按需调用可选工具 `agent_rest`（或同义 `qq_agent_rest`）自定义 1 分钟至 4 小时待机时长，到期后以「自由活动时间」唤醒。有效 QQ 事件（P1 强召唤、P2 热群跟进、P3 冷群低优余光）按优先级打断待机，其中 P2/P3 绝不中途 `steer` 打断活动回合。桥接运行期间，对应来信仍未读的 P1 提醒会在进入待机且回合彻底停稳 5 秒后检查一次，最多补发一次；异常回合处于指数退避时不补发。`qq_list_conversations` 附带热群标记 `hot: true` 并置顶排序；出站 `send-message` / `send-burst` 除已知内部密钥/PEM 私钥外发检查与审计外（群聊允许 `atUserId="all"` 发送 `@全体成员`，私聊拒绝），还会拦截 `\uFFFD` 乱码与明显 Markdown 语法（返回 `400` 打回重发）。QQ MCP 在每次桥接请求时自动附加 `state/desktop-agent.json` 中的桥接内部凭证与全局会话 ID，模型不用传令牌；`qq-tool-restrict.mjs` 只把 `mcp__qq__*` 绑定到当前全局 `desktop-agent` 会话而不限制其他 DSH 与本机工具，桥接 API 可访问账号内任意合法 QQ key，不依赖逐会话白名单。`agent_rest` 只结束当前模型回合，不限制休息或停止生命周期中的后续工具调用。
-- **全局数字角色能力**：WebUI 和符合条件的 QQ 注意信号复用一个持久 `desktop-agent` DSH session。会话可按需使用 `dsh-computer-use-win` 和 `mcp__qq__*` QQ 工具。GUI 发送不经过桥接 API 内容检查和审计。
+- **全局 QQ 自主策略**：无周期模型心跳，也不靠阻塞等待工具维持在线。回合正常结束未调 `agent_rest` 时，桥接自动进入默认 30 分钟自运转待机；角色也可按需调用可选工具 `agent_rest`（或同义 `qq_agent_rest`）自定义 1 分钟至 4 小时待机时长，到期后以「自由活动时间」唤醒。有效 QQ 事件（P1 强召唤、P2 热群跟进、P3 冷群低优余光）按优先级打断待机，其中 P2/P3 绝不中途 `steer` 打断活动回合。桥接运行期间，对应来信仍未读的 P1 提醒会在进入待机且回合彻底停稳 5 秒后检查一次，最多补发一次；异常回合处于指数退避时不补发。`qq_list_conversations` 附带热群标记 `hot: true` 并置顶排序；出站 `send-message` / `send-burst` 除已知内部密钥/PEM 私钥外发检查与审计外（群聊允许 `atUserId="all"` 发送 `@全体成员`，私聊拒绝），还会拦截 `\uFFFD` 乱码与明显 Markdown 语法（返回 `400` 打回重发）。QQ MCP 在每次桥接请求时自动附加 `state/desktop-agent.json` 中的桥接内部凭证与全局会话 ID，模型不用传令牌；`qq-tool-restrict.mjs` 只把 `mcp__qq__*` 绑定到当前全局 `desktop-agent` 会话而不限制其他 DSH 与本机工具，`main-tool-guard.mjs` 按 `devAgent.mainSession.mode`（`read-only` 默认 / `workspace-write` / `full`，对齐 DSH 权限预设命名）在 `tools.guard` 里拒绝写类工具调用（工具仍在列表里，但调不动），`denyTools` 可显式覆盖名单（读、联网、QQ、记忆、computer-use 不受影响；读类工具由 preset 自己挂载 `@deepseek-ai/dsh-tool-fs` / `dsh-tool-fs-search`——`@deepseek-ai/dsh-web-app` 在宿主层禁用了这两行，不挂就完全没有 `read`），桥接 API 可访问账号内任意合法 QQ key，不依赖逐会话白名单。`agent_rest` 只结束当前模型回合，不限制休息或停止生命周期中的后续工具调用。
+- **全局数字角色能力**：WebUI 和符合条件的 QQ 注意信号复用一个持久 `desktop-agent` DSH session。会话可按需使用 `dsh-computer-use-win` 和 `mcp__qq__*` QQ 工具，读文件、看图、搜索与联网工具保持可用；改代码、跑命令与重启服务移交 `mcp__dev__*` 交接的独立子服务（`dev-worker.bat` 可前台手动运行）。GUI 发送不经过桥接 API 内容检查和审计。
 - **交互增强**：
   - 全局数字角色通过 DSH 当前的用户交互流程与管理员沟通
   - DSH 自带的斜杠命令（如 `/model`）仍由 DSH 界面处理。桥接仅在已配置的 ownerQQ 私聊中识别纯文本 `/睡觉` 和 `/起床`：前者持久进入睡眠，取消当前与排队任务、清除已有提醒，并暂停 QQ 提醒与自动唤醒；后者结束睡眠并恢复一轮。WebUI「主会话」还可配置每日睡眠与起床闹钟（`desktopAgent.sleepSchedule`）。睡眠中的消息仍会缓冲，但不会积压提醒。WebUI 显示睡眠状态；重新启动桥接仍保持睡眠。其他 QQ 内容不解析为管理命令
@@ -90,6 +91,7 @@ npm install
 | `memory.timeoutMs` / `bootstrapLimit` / `bootstrapMaxChars` | A_Memorix 请求超时与新会话首次注入摘要的条数/字符上限；默认 `45000` ms、`6` 条、`2500` 字符。配置与维护说明见 [长期记忆方案](docs/guides/MEMORY_ARCHITECTURE.md) |
 | `memoryCurator.enabled` | 默认 `true`。长期记忆启用且连接本机部署的 Gateway 后，独立后台 preset 自动回顾已存原文。控制台「长期记忆 → 整理任务 → 旧记忆回顾」显示依据、用量、暂停与撤销，无每日组数或 token 配额。详见[旧记忆回顾](docs/guides/MEMORY_ARCHITECTURE.md#旧记忆回顾)。 |
 | `memoryOrganizer` | 休息后每日独立长期记忆整理配置（`enabled` 默认 `true`、`timeZone` 默认 `Asia/Shanghai`、`cliPath` 可选 headless CLI 覆盖） |
+| `devAgent` | 编程交接配置：`enabled`（默认 `true`；关闭只停子服务与队列消费，主会话仍强制按 `read-only` 拦截，`mainSession.mode: "full"` 与 `denyTools: []` 都不能旁路）、`worker.{autoStart,pollMs,opencodeCli,model,variant,agent,autoApprove,timeoutMs}`（`model` 与 `variant`（思考档，opencode 的 `model#variant`）可在控制台「模型设置 → 编程交接子服务」两个下拉里选，模型目录来自本机 `opencode models`、思考档来自 `opencode api GET /api/model`，留空用 opencode 默认；单条任务也可用 `submit_plan.model` / `submit_plan.variant` 覆盖）、`mainSession.mode`（默认 `read-only`：拒绝 `write`/`edit`/`apply_patch`/`pwsh`/`bash` 的调用；`workspace-write` 放开改文件但仍禁命令与重启；`full` 不裁剪）与可选 `mainSession.denyTools`（显式名单，设为 `[]` 同样完全放开）、`restart.{enabled,script,timeoutMs,waitReadyMs}`、`checks.{enabled,npmTest}`、`rollback.auto`（默认 `false`）与 `retentionDays`。详见 [编程交接与 dev 子服务](docs/guides/DEV_SUBSERVICE_QUEUE.md) |
 | `chatLearning` | 后台黑话与表情学习开关、来源范围及批次预算；默认启用，详见 [CHAT_LEARNING.md](docs/guides/CHAT_LEARNING.md) |
 | `decision.*` | 可选的桥接侧轻量决策预筛配置（默认 `enabled: false` 且各模块 `dryRun: true`）：含 `opencode-go` / `opencode-console` / `custom` 供应商、`usageGuard`、`breakers`（400/429 统一 `5` 次 `1` 小时切兜底）、`roleProfile`（`SHA-256` 无工具 HTTP 自动提炼唤醒画像，默认 `opencode-go/gemini-4-argon`、`maxChars: 800`）与 `modules.{groupWake,memoryCurator,stickerFilter}`；密钥优先经 WebUI 写入本机 `state/decision-secrets.json`，默认自动兼容查找 `OPENCODE_API_KEY` 与 DSH 中的 `OPENCODE_GO_API_KEY`，匿名统计存于 `state/decision-metrics.json`，`groupWake.dryRun: true` 完整旁路对照轨迹滚动存于 `state/decision-group-wake-dryrun.jsonl` |
 | `deny.*` | 旧版兼容字段（不再拦截控制台测试发送与全局数字角色）；全局数字角色会话通过桌面 QQ 通道读写 QQ |
@@ -146,6 +148,7 @@ npm start          # 或双击 start.bat（守护模式：崩溃自动重启，�
 - **桥接只能运行一个实例**（有单实例锁，重复启动会被拒绝并提示"已有实例在运行"）
 - **用 start.bat 启动**（守护模式），窗口别关——桥接崩溃会在 5 秒后自动拉起
 - 桥接异常/消息无反应时：双击 `restart.bat`（自动杀旧实例 → 清理锁 → 重新启动守护）
+- **编程交接子服务**：桥接启动时会自动拉起 `src/dev-worker.js`（`devAgent.worker.autoStart`，单实例锁 `state/dev-worker.lock`）；想看实时输出就双击 `dev-worker.bat` 前台运行。它消费 `state/dev-tasks/`，改完代码按需执行 `restart.bat` 并做健康判定，结果写在 `state/dev-results/`。`restart.bat` 只杀 `bridge.js`，不会带走它。
 - **DSH 重启后**，桥接重新探测 API 端口并接续原角色会话。提醒位置和确认进度按账号保存在 `state/ntqq-reminders-<account>.sqlite`。会话休息截止时间、恢复退避和停止状态保存在 `state/desktop-agent.json`。
 - 修改 `config.json` / `roles/` / `state/current-role.json` 后重启桥接生效；修改 `dsh/agent-presets/`（改完要跑 `node scripts/build-agent-preset-patches.mjs` 重新生成 bundle patch）或 MCP 配置后重启 DSH 生效
 
@@ -200,7 +203,7 @@ npm run self-test
 | 改变会话生命周期、唤醒/提醒规则、工具权限或桌面边界 | [RULES.md](RULES.md)、[docs/guides/ARCHITECTURE.md](docs/guides/ARCHITECTURE.md)、[AGENTS.md](AGENTS.md) |
 | 改变鉴权、路由白名单、工具守卫、路径/网络校验或文件落盘策略 | [docs/guides/SECURITY_BASELINE.md](docs/guides/SECURITY_BASELINE.md)、[RULES.md](RULES.md)、对应 `scripts/test-audit-*.mjs` |
 | 修改控制台 API 或前端交互（`public/console.*`） | [scripts/console-ui-fixture.mjs](scripts/console-ui-fixture.mjs)（补齐离线 mock），并运行 `node scripts/test-console-static.mjs`（有 Playwright 时加跑 `npm run test:console-ui`） |
-| 修改独立通道（NTQQ）、长期记忆、后台学习、令牌计价或 Maa-Agent | 对应专题文档：[NTQQ_ATTENTION.md](docs/guides/NTQQ_ATTENTION.md) / [NTQQ_HISTORY.md](docs/guides/NTQQ_HISTORY.md) / [NTQQ_SEND.md](docs/guides/NTQQ_SEND.md) / [MEMORY_ARCHITECTURE.md](docs/guides/MEMORY_ARCHITECTURE.md) / [CHAT_LEARNING.md](docs/guides/CHAT_LEARNING.md) / [TOKEN_USAGE_CONSOLE.md](docs/guides/TOKEN_USAGE_CONSOLE.md) / [MAA_AGENT.md](docs/guides/MAA_AGENT.md) |
+| 修改独立通道（NTQQ）、长期记忆、后台学习、令牌计价、编程交接或 Maa-Agent | 对应专题文档：[NTQQ_ATTENTION.md](docs/guides/NTQQ_ATTENTION.md) / [NTQQ_HISTORY.md](docs/guides/NTQQ_HISTORY.md) / [NTQQ_SEND.md](docs/guides/NTQQ_SEND.md) / [MEMORY_ARCHITECTURE.md](docs/guides/MEMORY_ARCHITECTURE.md) / [CHAT_LEARNING.md](docs/guides/CHAT_LEARNING.md) / [TOKEN_USAGE_CONSOLE.md](docs/guides/TOKEN_USAGE_CONSOLE.md) / [DEV_SUBSERVICE_QUEUE.md](docs/guides/DEV_SUBSERVICE_QUEUE.md) / [MAA_AGENT.md](docs/guides/MAA_AGENT.md) |
 
 ### 2. 文档编写与维护四原则
 
@@ -212,7 +215,7 @@ npm run self-test
 ```bash
 node --check src/bridge.js                           # 主程序语法门禁
 node scripts/build-agent-preset-patches.mjs --check  # preset 源与 bundle patch 一致性
-npm test                                             # 全量离线回归套件（53 个脚本）
+npm test                                             # 全量离线回归套件（55 个脚本）
 node scripts/privacy-scan.mjs --tracked-only         # 隐私与敏感信息扫描（防真凭据/本机路径入库）
 ```
 
@@ -240,6 +243,10 @@ qq-bridge/
     dsh-client.js       # DSH API 客户端
     mcp-qq.js           # QQ 消息与媒体读写 MCP 工具
     mcp-memory-safe.js  # A_Memorix 长期记忆 MCP 工具
+    dev-tasks.js        # 编程交接队列（校验 / 原子落盘 / 去重）
+    mcp-dev.js          # mcp__dev__* 编程交接写入前端
+    dev-worker.js       # 独立执行端（opencode / 重启 / 判活，不依赖 DSH）
+    dev-models.js       # opencode CLI 解析与模型目录（`opencode models`）
     md-to-plain.js      # Markdown → QQ 纯文本
     self-test.js        # DSH 侧自测（完整模块列表见 docs/FOLDER_MAP.md）
   scripts/              # 测试、运维与诊断脚本

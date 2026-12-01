@@ -1193,6 +1193,170 @@ document.getElementById('dshEffortSave').addEventListener('click', async () => {
     msg.className = 'meta err';
   }
 });
+// ── 编程交接子服务（opencode）模型 ─────────────────────────────────────────────
+let devModelsLoaded = false;
+// 模型 id → 可选思考档 [{ id, effort }]；只含档位名，不含任何 provider 凭据。
+let devVariantCatalog = new Map();
+
+function setDevModelMsg(text, tone) {
+  const msg = document.getElementById('devModelMsg');
+  msg.textContent = text;
+  msg.className = tone ? `meta ${tone}` : 'meta';
+}
+
+async function loadDevStatus() {
+  const target = document.getElementById('devStatusText');
+  const r = await api('/api/dev/status');
+  if (!r?.ok) {
+    target.textContent = r?.error || '读取失败';
+    return;
+  }
+  const counts = r.counts || {};
+  const worker = r.worker;
+  const workerText = !r.enabled ? '已禁用（devAgent.enabled=false）'
+    : worker ? (worker.alive ? `子服务在线（pid ${worker.pid}）` : '子服务未运行（双击 dev-worker.bat 或等桥接拉起）')
+      : '子服务未运行';
+  const spec = `${r.model || '-'}${r.variant ? '#' + r.variant : ''}`;
+  target.textContent = `${workerText} ｜ 队列 待处理 ${counts.pending || 0} / 执行中 ${counts.running || 0} / 完成 ${counts.done || 0} / 失败 ${counts.failed || 0} ｜ 当前模型 ${spec}`;
+}
+
+// 思考档下拉只列当前模型自己的档：opencode 的档位是模型自带的，
+// 给 A 模型选的 high 拿去跑 B 模型会直接报 Variant unavailable。
+function renderDevVariants(modelId, selected) {
+  const select = document.getElementById('devModelVariant');
+  const note = document.getElementById('devVariantNote');
+  const variants = devVariantCatalog.get(modelId) || [];
+  select.replaceChildren();
+  const fallback = document.createElement('option');
+  fallback.value = '';
+  fallback.textContent = variants.length ? '（模型默认档）' : '（该模型不提供档位）';
+  select.appendChild(fallback);
+  for (const variant of variants) {
+    const option = document.createElement('option');
+    option.value = variant.id;
+    option.textContent = variant.effort && variant.effort !== variant.id ? `${variant.id}（${variant.effort}）` : variant.id;
+    select.appendChild(option);
+  }
+  select.disabled = variants.length === 0;
+  const inCatalog = variants.some((variant) => variant.id === selected);
+  if (selected && !inCatalog && modelId) {
+    const extra = document.createElement('option');
+    extra.value = selected;
+    extra.textContent = `${selected}（当前配置，该模型未声明）`;
+    select.appendChild(extra);
+    select.disabled = false;
+  }
+  select.value = selected || '';
+  if (!modelId) note.textContent = '模型留空时思考档也用 opencode 默认。';
+  else if (!variants.length) note.textContent = '该模型没有可选思考档，交给它自己的默认设置。';
+  else note.textContent = `该模型 ${variants.length} 档：${variants.map((variant) => variant.id).join(' / ')}`;
+}
+
+function fillDevModelSelect(models, selected, selectedVariant) {
+  const select = document.getElementById('devModelSelect');
+  select.replaceChildren();
+  const fallback = document.createElement('option');
+  fallback.value = '';
+  fallback.textContent = '（opencode 默认模型）';
+  select.appendChild(fallback);
+  const groups = new Map();
+  devVariantCatalog = new Map();
+  for (const item of models) {
+    const label = item.provider || '其他';
+    let group = groups.get(label);
+    if (!group) {
+      group = document.createElement('optgroup');
+      group.label = label;
+      groups.set(label, group);
+      select.appendChild(group);
+    }
+    // 只留档位名：即使上游哪天多塞字段，也不会被带进页面。
+    const variants = Array.isArray(item.variants)
+      ? item.variants
+        .filter((variant) => variant && typeof variant.id === 'string')
+        .map((variant) => ({ id: variant.id, effort: String(variant.effort || '') }))
+      : [];
+    devVariantCatalog.set(item.id, variants);
+    const option = document.createElement('option');
+    option.value = item.id;
+    option.textContent = variants.length ? `${item.model || item.id}（${variants.length} 档）` : (item.model || item.id);
+    group.appendChild(option);
+  }
+  if (selected && !models.some((item) => item.id === selected)) {
+    const extra = document.createElement('option');
+    extra.value = selected;
+    extra.textContent = `${selected}（当前配置，目录未列出）`;
+    select.appendChild(extra);
+  }
+  select.value = selected || '';
+  renderDevVariants(selected || '', selectedVariant || '');
+}
+
+async function loadDevModels(force) {
+  if (devModelsLoaded && !force) return;
+  const note = document.getElementById('devModelNote');
+  note.textContent = '正在读取 opencode 模型目录与思考档…';
+  const r = await api(force ? '/api/dev/models?refresh=1' : '/api/dev/models');
+  const models = Array.isArray(r?.models) ? r.models : [];
+  fillDevModelSelect(models, String(r?.selected || ''), String(r?.selectedVariant || ''));
+  if (models.length) {
+    devModelsLoaded = true;
+    const withVariants = models.filter((item) => (item.variants || []).length).length;
+    const variantText = r?.variantsAvailable === false
+      ? `思考档目录读不到（${r.variantError || 'opencode 未返回'}），只能选模型。`
+      : `其中 ${withVariants} 个模型提供思考档（来自 opencode，可按模型选 low/high/max 等）。`;
+    note.textContent = `已从 opencode 读取 ${models.length} 个模型（${r.cli || 'opencode'}）。${variantText} 保存后下一条任务生效；单条任务也可以在 submit_plan 里用 model / variant 覆盖。`;
+    setDevModelMsg('', '');
+  } else {
+    devModelsLoaded = false;
+    note.textContent = `无法读取 opencode 模型目录：${r?.error || '未返回任何模型'}。仍可手动填写 provider/model。`;
+  }
+}
+
+async function saveDevModel(model, variant) {
+  setDevModelMsg('保存中…', '');
+  const r = await api('/api/dev/settings', 'POST', { model, variant });
+  if (r?.ok) {
+    const spec = `${r.model || '（opencode 默认）'}${r.variant ? '#' + r.variant : ''}`;
+    setDevModelMsg(`✅ 已保存为 ${spec}；下一条任务生效`, 'ok');
+    document.getElementById('devModelInput').value = '';
+    await Promise.all([loadDevModels(true), loadDevStatus()]);
+  } else {
+    setDevModelMsg('❌ ' + (r?.error || '保存失败'), 'err');
+  }
+}
+
+document.getElementById('devModelSelect').addEventListener('change', () => {
+  // 换模型就重置思考档：旧模型的档对新模型不一定有效。
+  renderDevVariants(document.getElementById('devModelSelect').value, '');
+});
+
+document.getElementById('devModelRefresh').addEventListener('click', async () => {
+  const button = document.getElementById('devModelRefresh');
+  button.disabled = true;
+  button.textContent = '读取中…';
+  await loadDevModels(true);
+  button.disabled = false;
+  button.textContent = '刷新目录';
+});
+
+document.getElementById('devModelSave').addEventListener('click', async () => {
+  await saveDevModel(
+    document.getElementById('devModelSelect').value,
+    document.getElementById('devModelVariant').value
+  );
+});
+
+document.getElementById('devModelManualSave').addEventListener('click', async () => {
+  const value = document.getElementById('devModelInput').value.trim();
+  if (!value) {
+    setDevModelMsg('请先填写 provider/model，或选择「opencode 默认模型」后点保存', 'err');
+    return;
+  }
+  // 手填可以是 `provider/model`，也可以是 `provider/model#high`；带 # 时以手填的档为准。
+  await saveDevModel(value, document.getElementById('devModelVariant').value);
+});
+
 document.getElementById('ownerQQSave').addEventListener('click', async function () {
   const msg = document.getElementById('ownerQQMsg');
   this.disabled = true;
@@ -3165,6 +3329,8 @@ async function loadPage(page, force = false) {
       break;
     case 'model':
       if (loadForms) jobs.push(refreshDshModel());
+      jobs.push(loadDevStatus());
+      if (loadForms) jobs.push(loadDevModels(false));
       break;
     case 'decision':
       jobs.push(refreshDecisionStatus(loadForms));
