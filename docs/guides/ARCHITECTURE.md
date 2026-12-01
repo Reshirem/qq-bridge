@@ -106,7 +106,8 @@
 ### 2. 长期记忆、后台黑话/表情学习与商城表情
 
 - **A_Memorix 长期记忆（`src/a-memorix-gateway.js` 与 `src/a-memorix-readonly.js`）**：可选记忆的写入、相关度检索、单条读取、合并替换（`memory_replace`）和删除由 Gateway 统一接入；DSH 五个记忆工具、首次会话自身经历摘要和 WebUI 常规记忆操作访问同一 namespace。已认证的本机 WebUI 还可通过只读 SQLite 适配器分页浏览该 namespace 的 `paragraphs` 活动原始段落（agent-call 白名单不开放此路由）。设计和部署前提见 [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md)。
-- **存量记忆回顾**：`memory-curator` 独立处理同来源已存原文，使用拒绝全部工具的 Host preset 或隔离 headless。桥接核验来源和版本并经 Gateway 保存可撤销的派生记录（含二选一保留/淘汰与撤销还原）。[回顾流程](MEMORY_ARCHITECTURE.md#旧记忆回顾)（可选启用 `decision.modules.memoryCurator` 仅对 `qq/` 源候选执行高置信 `keep` 粗筛，`assistant/` 源直达原模型。）
+- **桥接统一模型供应商与直调路由（`src/llm-providers.js`）**：抽离独立的供应商与模型库层，支持 `opencode-go` / `opencode-console`（官方端点 + 聊天 `x-opencode-session` + 真实 `qq-bridge/1.0` 客户端头 + `OPENCODE_API_KEY`/DSH 凭据复用）及任意自定义 OpenAI 兼容/System One 供应商；每条模型默认 `kind="llm"`（大语言模型），可单选切为 `kind="decision"`（决策模型），支持从 `/models` API 拉取并弹窗勾选追加（同模型 ID 跳过不覆盖），密钥隔离存于 `state/llm-provider-secrets.json` 并接入出站已知密钥检测。决策模块（`decision-service.js`）可直接选用供应商库中的供应商和对应类型模型；旧记忆回顾（`memoryCurator`）、纯文本黑话/人物学习（`chatLearningText`）与看图/商城整包表情学习（`chatLearningVision`）均默认走桥接无工具 HTTP 直调（所选供应商未配密钥前隐式默认自动回退 DSH，也可手动切回 `dsh`；支持多模态 `image_url` 直传、商城每页 4 张自动分页合并、一次备选回退与 `token-ledger` 用量入账）。
+- **存量记忆回顾**：`memory-curator` 独立处理同来源已存原文，默认按 `llmProviders.routes.memoryCurator` 走桥接无工具直调（也可切换为拒绝全部工具的 DSH Host preset 或隔离 headless）。桥接核验来源和版本并经 Gateway 保存可撤销的派生记录（含二选一保留/淘汰与撤销还原）。[回顾流程](MEMORY_ARCHITECTURE.md#旧记忆回顾)（可选启用 `decision.modules.memoryCurator` 仅对 `qq/` 源候选执行高置信 `keep` 粗筛，`assistant/` 源直达原模型。）
 - **DSH Host 后台分组会话（`src/background-sessions.js`）**：后台任务沿用主角色的 Host Workspace 和 Session 创建接口。`memory-organizer` 归入「长期记忆整理」分组，`chat-learning` 和 `market-analysis` 共用「后台黑话与表情学习」分组。桥接只在首次创建时命名分组，提交任务前登记并命名会话，按请求 ID 读取本回合持久事件，模型选择只作用于当前后台会话；任务完成后按登记 ID 自动归档空闲后台会话（控制台也可手动清理）。`qq-agent-presets` 为四个后台 preset 的 `persona` 设置 `complete: true` 与 `includeRuntimeContext: false`（剥离无关的宿主桌面操作、MCP 资源列表和 Web GUI 提示片段），并注册专属工具与执行守卫：学习仅能读取绑定到当前会话的批次图片，记忆整理仅能调用五个记忆工具。Host 无法预建会话时，桥接回退到隔离的 headless 流程和临时 patch。
 - **黑话、表情语义索引与商城表情包（`src/chat-learning.js`、`src/sticker-memory.js`、`src/market-packs.js`）**：按 QQ 来源分批保存学习队列、证据与知识，`src/learning-assets.js` 按内容哈希保存本地表情（详见 [CHAT_LEARNING.md](CHAT_LEARNING.md)）。可选启用 `decision.modules.stickerFilter` 在图片入批送审前先过滤截图/实拍图。`sticker-memory.js` 将表情目录投影到独立的 A_Memorix `qq-bridge-stickers` 空间，QQ 工具按当前会话和普通表情（`regularEnabled`）、商城表情（`marketEnabled`）各自开关将检索命中映射回可发送的稳定 ID；角色复检建议经 WebUI 采纳后生效。`market-packs.js` 支持按包 ID/分享链接读取腾讯商城目录、预览、整包收录与移除；收录时将整包视觉分析任务提交到独立 `market-analysis` 会话，商城原释义与分析注解共同编入表情索引。
 
@@ -135,7 +136,7 @@
 
 - `src/native-qq.js` / `src/native-reminders.js`：桌面 QQ 本地通道运行时、常驻 SQLCipher 只读查询连接与按账号持久化的原生提醒水位。
 - `src/autonomy-policy.js` / `src/sleep-schedule.js`：纯函数形式的 QQ 注意信号分类与每日睡眠/起床闹钟计算。
-- `src/decision-client.js` / `src/decision-service.js`：OpenCode Go/Console 与自定义端点的安全 System One HTTP 客户端、400/429 统一 5 次 1 小时兜底熔断器、角色卡 `SHA-256` 唤醒画像提炼缓存，以及群聊读空气、旧记忆粗筛和表情图预筛的 `dryRun` 匿名对照统计与 `state/decision-group-wake-dryrun.jsonl` 完整旁路轨迹记录编排。
+- `src/decision-client.js` / `src/decision-service.js` / `src/llm-providers.js`：统一桥接供应商与模型库（OpenCode 预设 + 自定义端点、`llm`/`decision` 模型类型、隔离密钥与直调路由）、安全 System One HTTP 客户端、400/429 统一 5 次 1 小时兜底熔断器、角色卡 `SHA-256` 唤醒画像提炼缓存，以及群聊读空气、旧记忆粗筛和表情图预筛的 `dryRun` 匿名对照统计与 `state/decision-group-wake-dryrun.jsonl` 完整旁路轨迹记录编排。
 - `src/dsh-client.js` / `src/dsh-diagnostics.js` / `src/dsh-mcp-management.js` / `src/background-sessions.js`：DSH API/鉴权/事件流、主会话有界诊断、MCP manager 状态/探测/重连，以及后台分组会话调度。
 - `src/mcp-qq.js`：以 `mcp__qq__*` 注册 QQ 消息、合并转发、分级看图、表情、戳一戳、状态和主动休息工具。
 - `src/dev-tasks.js` / `src/mcp-dev.js` / `src/dev-worker.js`：编程交接队列的校验与原子落盘、`mcp__dev__*` 写入前端，以及直调本机 opencode 的独立执行/重启/判活子服务。

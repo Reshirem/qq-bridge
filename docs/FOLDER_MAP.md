@@ -27,7 +27,7 @@
 | `qq-card.js` | QQ Ark/JSON 卡片消息的安全解析与单行摘要格式化 |
 | `qq-message-reference.js` / `qq-image-references.js` | QQ 消息定位（`id:` / `seq:本地序号@缓存标识`）解析，以及已读图片/视频的会话内有界 `imageRef`/`videoRef` 登记 |
 | `autonomy-policy.js` / `sleep-schedule.js` | 不依赖运行时状态的 QQ 注意信号分类规则，以及桥接本地时区的每日睡眠/起床闹钟计算 |
-| `decision-client.js` / `decision-service.js` | 桥接侧 OpenCode Go/Console 决策模型安全 HTTP 客户端、统一 400/429 熔断、角色唤醒画像自动提炼缓存，以及群聊读空气/旧记忆粗筛/表情预筛编排 |
+| `decision-client.js` / `decision-service.js` / `llm-providers.js` | 桥接侧统一模型供应商与模型库（OpenCode Go/Console 预设与自定义 OpenAI 兼容端点，模型按 `llm` / `decision` 区分，隔离密钥存 `state/llm-provider-secrets.json`，供决策模型与桥接直调的旧记忆回顾/黑话/人物/表情学习复用）、统一 400/429 熔断、角色唤醒画像自动提炼缓存，以及群聊读空气/旧记忆粗筛/表情预筛编排 |
 | `dsh-client.js` / `dsh-diagnostics.js` / `dsh-mcp-management.js` | DSH API/鉴权/事件流客户端、主会话工具错误/图片接纳/模型重试有界诊断，以及 DSH MCP manager 状态订阅、探测与定向重连 |
 | `background-sessions.js` | DSH Host 后台分组会话（长期记忆整理、后台学习、商城整包分析）创建、模型选择、持久事件读取与空闲归档 |
 | `mcp-qq.js` | `mcp__qq__*` QQ 消息、合并转发、分级看图、视频抽帧、表情、戳一戳、当前通道状态及主动休息工具 |

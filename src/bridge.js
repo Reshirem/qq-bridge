@@ -70,8 +70,8 @@ import { createLearningSessionCleanup } from './learning-sessions.js';
 import { createLearningAssets } from './learning-assets.js';
 import { runBackgroundTurn, backgroundAnswerText, collectLearningTurn, learningSessionTitle, formatTurnEndDetail } from './background-sessions.js';
 import { memoryOrganizerDesktopProvider, memoryOrganizerCliLaunch } from './dsh-headless.js';
-import { createCurator, curatorTask } from './memory-curator.js';
-import { runLearningHeadless, LEARNING_JSON_RETRY_PROMPT, isLearningJsonSyntaxError } from './learning-runner.js';
+import { createCurator, curatorTask, CURATOR_PROMPT } from './memory-curator.js';
+import { runLearningHeadless, LEARNING_JSON_RETRY_PROMPT, isLearningJsonSyntaxError, parseLearningResult } from './learning-runner.js';
 import { createStickerMemory } from './sticker-memory.js';
 import { createMarketPacks, localMarketPackIds } from './market-packs.js';
 import { analyzeMarketPack, MARKET_PAGE_SIZE } from './market-analysis.js';
@@ -89,6 +89,15 @@ import {
   validateDecisionSettingsInput,
   createDecisionService,
 } from './decision-service.js';
+import {
+  LLM_PROVIDER_SECRETS_FILE,
+  LEARNING_DIRECT_SYSTEM_PROMPT,
+  MARKET_DIRECT_SYSTEM_PROMPT,
+  normalizeLlmProvidersConfig,
+  validateProviderInput,
+  validateRoutesInput,
+  createLlmProviderService,
+} from './llm-providers.js';
 import { buildPatches, patchFileFor } from '../scripts/build-agent-preset-patches.mjs';
 import {
   mergeStickerLibrary,
@@ -708,6 +717,10 @@ function refreshKnownRuntimeSecrets(currentCfg) {
     addRuntimeSecret(decSecrets.mainText);
     addRuntimeSecret(decSecrets.roleText);
   }
+  const llmSecrets = readJsonSafe(path.join(STATE_DIR, LLM_PROVIDER_SECRETS_FILE), null, false);
+  if (llmSecrets?.keys && typeof llmSecrets.keys === 'object') {
+    for (const val of Object.values(llmSecrets.keys)) addRuntimeSecret(val);
+  }
 }
 
 // 读取 DSH 模型能力的在途 Promise：withTimeout 只做 Promise.race，不会取消底层 RPC，
@@ -888,7 +901,10 @@ function loadConfig() {
     // 只用于首次迁移旧账本。
     pricing: file.pricing ?? null,
     socialV2: qqChannelConfig(file.socialV2),
-    decision: normalizeDecisionConfig(file.decision),
+    llmProviders: normalizeLlmProvidersConfig(file.llmProviders),
+    decision: normalizeDecisionConfig(file.decision, {
+      providerIds: normalizeLlmProvidersConfig(file.llmProviders).providers.map((p) => p.id),
+    }),
   };
 
   // Keep explicit credentials distinct from a token discovered from the local DSH logs.
@@ -1330,11 +1346,24 @@ async function main() {
 
   const feedbackTimes = new Map(); // key -> [timestamp]：AI 反馈限频（内存态）
 
-  // ── 决策模型预筛与唤醒画像服务 ───────────────────────────────────────────
+  // ── 统一桥接模型供应商与决策模型服务 ────────────────────────────────────
   const decisionShutdown = new AbortController();
+  const llmProviderService = createLlmProviderService({
+    stateDir: STATE_DIR,
+    getConfig: () => cfg.llmProviders,
+    readDecisionSecrets: () => {
+      const dec = readJsonSafe(path.join(STATE_DIR, 'decision-secrets.json'), null, false);
+      return { provider: cfg.decision?.provider || 'opencode-go', mainText: String(dec?.main ?? '').trim() };
+    },
+    atomicWriteJson,
+    readJsonSafe,
+    log,
+    redactText: redactSensitiveText,
+  });
   const decisionService = createDecisionService({
     stateDir: STATE_DIR,
     getConfig: () => cfg.decision,
+    llmProviders: llmProviderService,
     readActiveRole: () => {
       const roleName = readRoleState()?.role;
       if (!roleName) return null;
@@ -1589,7 +1618,140 @@ async function main() {
     }
   }
 
+  async function runDirectLearning(routeKey, task, images, signal, mode = 'chat') {
+    const sessionId = `bridge-${mode === 'market' ? 'market' : 'learning'}:${crypto.randomUUID()}`;
+    const totalUsage = { inputTokens: 0, outputTokens: 0 };
+    const recordDirectUsage = (res, turn, step) => {
+      const sample = res?.usage;
+      if (!sample) return;
+      totalUsage.inputTokens += Math.max(0, (Number(sample.inputTokens) || 0) + (Number(sample.cacheReadTokens) || 0) + (Number(sample.cacheWriteTokens) || 0));
+      totalUsage.outputTokens += Math.max(0, Number(sample.outputTokens) || 0);
+      try {
+        tokenLedger.ingestSample({
+          sessionId,
+          feature: 'learning',
+          provider: res.providerId,
+          model: res.model,
+          turn,
+          step,
+          seq: -1,
+          usage: sample,
+        });
+      } catch (error) {
+        log('后台学习用量记录失败', error.message);
+      }
+    };
+
+    const runOneJsonCall = async ({ system, userContent, purpose, turn, parseMode }) => {
+      const firstMessages = [{ role: 'user', content: userContent }];
+      const firstRes = await llmProviderService.runRouteChat(routeKey, {
+        system,
+        messages: firstMessages,
+        purpose,
+        temperature: 0.2,
+        signal,
+      });
+      recordDirectUsage(firstRes, turn, 1);
+      try {
+        return parseLearningResult(firstRes.text, parseMode);
+      } catch (error) {
+        if (!isLearningJsonSyntaxError(error) || signal?.aborted) {
+          error.usage = totalUsage;
+          throw error;
+        }
+        log(`后台学习直调返回非法 JSON，重试一次（${sessionId}）：${error.message}`);
+        const retryRes = await llmProviderService.runRouteChat(routeKey, {
+          system,
+          messages: [
+            ...firstMessages,
+            { role: 'assistant', content: firstRes.text },
+            { role: 'user', content: LEARNING_JSON_RETRY_PROMPT },
+          ],
+          purpose,
+          temperature: 0.1,
+          signal,
+        });
+        recordDirectUsage(retryRes, turn, 2);
+        try {
+          return parseLearningResult(retryRes.text, parseMode);
+        } catch (retryError) {
+          retryError.usage = totalUsage;
+          throw retryError;
+        }
+      }
+    };
+
+    try {
+      if (mode === 'market') {
+        const parsedTask = JSON.parse(task);
+        const catalog = Array.isArray(parsedTask?.stickers) ? parsedTask.stickers : [];
+        const catalogById = new Map(catalog.map((item) => [item.id, item]));
+        const allStickerNames = catalog.map((item) => ({ id: item.id, name: item.name }));
+        const totalPages = Math.max(1, Math.ceil(images.length / MARKET_PAGE_SIZE));
+        const mergedStickers = [];
+        for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
+          signal?.throwIfAborted();
+          const pageImages = images.slice(pageIndex * MARKET_PAGE_SIZE, (pageIndex + 1) * MARKET_PAGE_SIZE);
+          const pageStickers = pageImages.map((img) => catalogById.get(img.id) ?? { id: img.id });
+          const userContent = [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                pack: parsedTask?.pack || '',
+                page: pageIndex + 1,
+                totalPages,
+                allStickerNames,
+                pageStickers,
+              }),
+            },
+            ...pageImages.flatMap((img) => ([
+              { type: 'text', text: `表情序号 ${img.id}${img.note ? `（${img.note}）` : ''}：` },
+              { type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } },
+            ])),
+          ];
+          const pageResult = await runOneJsonCall({
+            system: MARKET_DIRECT_SYSTEM_PROMPT,
+            userContent,
+            purpose: 'market-analysis',
+            turn: pageIndex + 1,
+            parseMode: 'market',
+          });
+          mergedStickers.push(...pageResult.stickers);
+        }
+        return { stickers: mergedStickers, sessionId, usage: totalUsage };
+      }
+
+      const userContent = images.length
+        ? [
+            { type: 'text', text: task },
+            ...images.flatMap((img) => ([
+              { type: 'text', text: `以下是图片编号 ${img.id}${img.note ? `（${img.note}）` : ''}：` },
+              { type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } },
+            ])),
+          ]
+        : task;
+      const result = await runOneJsonCall({
+        system: LEARNING_DIRECT_SYSTEM_PROMPT,
+        userContent,
+        purpose: 'chat-learning',
+        turn: 1,
+        parseMode: 'chat',
+      });
+      return { ...result, sessionId, usage: totalUsage };
+    } catch (error) {
+      if (!error.usage) error.usage = totalUsage;
+      throw error;
+    }
+  }
+
   async function runVisualLearning(task, images, signal, mode = 'chat') {
+    const directRouteKey = mode === 'market' || (Array.isArray(images) && images.length > 0)
+      ? 'chatLearningVision'
+      : 'chatLearningText';
+    if (llmProviderService.isRouteDirect(directRouteKey)) {
+      signal?.throwIfAborted();
+      return runDirectLearning(directRouteKey, task, Array.isArray(images) ? images : [], signal, mode);
+    }
     const model = { provider: cfg.dsh.provider, model: cfg.dsh.model, ...(cfg.dsh.reasoningEffort ? { reasoningEffort: cfg.dsh.reasoningEffort } : {}) };
     const sessionIds = new Set();
     const preset = mode === 'market' ? 'market-analysis' : 'chat-learning';
@@ -2131,7 +2293,8 @@ async function main() {
     const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { version:1, entries:{} };
     const worker = createCurator({ state, gateway, persist:next => atomicWriteJson(file,next),
       list:cursor => listAMemorixParagraphs({ stateDir:A_MEMORIX_STATE_DIR, namespace, cursor, limit:100 }),
-      available:() => gateway === memoryGateway && !curatorShutdown.signal.aborted && !memoryOrganizerWorkerPromise && dshReady,
+      available:() => gateway === memoryGateway && !curatorShutdown.signal.aborted && !memoryOrganizerWorkerPromise
+        && (llmProviderService.isRouteDirect('memoryCurator') ? llmProviderService.isRouteReady('memoryCurator') : dshReady),
       analyze:analyzeCuratorGroup });
     curatorBinding = { gateway, worker };
     return worker;
@@ -2171,6 +2334,30 @@ async function main() {
       }
       return out;
     };
+    if (llmProviderService.isRouteDirect('memoryCurator')) {
+      const res = await llmProviderService.runRouteChat('memoryCurator', {
+        system: CURATOR_PROMPT,
+        messages: [{ role: 'user', content: task }],
+        purpose: 'memory-curator',
+        temperature: 0.1,
+        signal,
+      });
+      try {
+        tokenLedger.ingestSample({
+          sessionId: `bridge-curator:${crypto.randomUUID()}`,
+          feature: 'curator',
+          provider: res.providerId,
+          model: res.model,
+          turn: 1,
+          step: 1,
+          seq: -1,
+          usage: res.usage,
+        });
+      } catch (error) {
+        log('旧记忆回顾用量记录失败', error.message);
+      }
+      return finishCuratorText({ text: res.text });
+    }
     const model = { provider:cfg.dsh.provider, model:cfg.dsh.model, reasoningEffort:cfg.dsh.reasoningEffort };
     const sessionId = dshPresetIds.includes(preset)
       ? await createBackgroundSession('memory-curator-workspace', '旧记忆回顾', preset) : '';
@@ -4316,7 +4503,9 @@ async function main() {
             const body = await readBody();
             let validated;
             try {
-              validated = validateDecisionSettingsInput(body, cfg.decision);
+              validated = validateDecisionSettingsInput(body, cfg.decision, {
+                providerIds: cfg.llmProviders?.providers?.map((p) => p.id) ?? [],
+              });
             } catch (error) {
               sendJson({ ok: false, error: error?.message ?? '决策设置无效' }, 400);
               return;
@@ -4392,6 +4581,125 @@ async function main() {
             return;
           }
           sendJson({ ok: false, error: '未知决策模型接口' }, 404);
+          return;
+        }
+        if (url.pathname === '/api/llm-providers' || url.pathname.startsWith('/api/llm-providers/')) {
+          if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+            sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
+            return;
+          }
+          if (req.method === 'GET' && url.pathname === '/api/llm-providers') {
+            sendJson({ ok: true, registry: llmProviderService.getStatus() });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/llm-providers/provider') {
+            const body = await readBody();
+            let validated;
+            try {
+              validated = validateProviderInput(body, cfg.llmProviders);
+            } catch (error) {
+              sendJson({ ok: false, error: error?.message ?? '供应商配置无效' }, 400);
+              return;
+            }
+            const configFile = path.join(ROOT, 'config.json');
+            try {
+              const file = readConfigObject(configFile);
+              atomicWriteConfigJson(configFile, { ...file, llmProviders: validated.nextConfig });
+              llmProviderService.applyProviderSecretUpdate(validated.provider.id, validated.secretAction);
+              cfg.llmProviders = validated.nextConfig;
+              refreshKnownRuntimeSecrets(cfg);
+              scheduleCurator();
+              log(`控制台：桥接模型供应商「${validated.provider.name}」（${validated.provider.id}）已保存`);
+              sendJson({ ok: true, provider: validated.provider, registry: llmProviderService.getStatus() });
+            } catch (error) {
+              sendJson({ ok: false, error: `写入 config.json 失败：${error?.message ?? error}` }, 500);
+            }
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/llm-providers/provider/delete') {
+            const body = await readBody();
+            const targetId = String(body?.id ?? '').trim().toLowerCase();
+            if (!targetId) {
+              sendJson({ ok: false, error: '请指定要删除的供应商 ID' }, 400);
+              return;
+            }
+            const cur = normalizeLlmProvidersConfig(cfg.llmProviders);
+            const exists = cur.providers.some((p) => p.id === targetId);
+            if (!exists) {
+              sendJson({ ok: false, error: `找不到供应商：${targetId}` }, 404);
+              return;
+            }
+            const inUseRoutes = Object.entries(cur.routes)
+              .filter(([, route]) => route.implicit !== true && route.mode === 'provider' && (route.providerId === targetId || route.fallbackProviderId === targetId))
+              .map(([k]) => k);
+            if (inUseRoutes.length) {
+              sendJson({ ok: false, error: `该供应商正在被后台路由使用（${inUseRoutes.join('、')}），请先切换模型后再删除` }, 409);
+              return;
+            }
+            if (cfg.decision?.provider === targetId || cfg.decision?.roleProfile?.provider === targetId) {
+              sendJson({ ok: false, error: '该供应商正在被决策模型或角色画像提炼使用，请先在决策模型页切换后再删除' }, 409);
+              return;
+            }
+            const nextConfig = { ...cur, providers: cur.providers.filter((p) => p.id !== targetId) };
+            const configFile = path.join(ROOT, 'config.json');
+            try {
+              const file = readConfigObject(configFile);
+              atomicWriteConfigJson(configFile, { ...file, llmProviders: nextConfig });
+              llmProviderService.deleteProviderSecret(targetId);
+              cfg.llmProviders = nextConfig;
+              refreshKnownRuntimeSecrets(cfg);
+              log(`控制台：桥接模型供应商「${targetId}」已删除`);
+              sendJson({ ok: true, registry: llmProviderService.getStatus() });
+            } catch (error) {
+              sendJson({ ok: false, error: `写入 config.json 失败：${error?.message ?? error}` }, 500);
+            }
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/llm-providers/routes') {
+            const body = await readBody();
+            let validated;
+            try {
+              validated = validateRoutesInput(body, cfg.llmProviders);
+            } catch (error) {
+              sendJson({ ok: false, error: error?.message ?? '后台模型分配无效' }, 400);
+              return;
+            }
+            const configFile = path.join(ROOT, 'config.json');
+            try {
+              const file = readConfigObject(configFile);
+              atomicWriteConfigJson(configFile, { ...file, llmProviders: validated.nextConfig });
+              cfg.llmProviders = validated.nextConfig;
+              scheduleCurator();
+              log('控制台：后台任务模型分配已更新');
+              sendJson({ ok: true, registry: llmProviderService.getStatus() });
+            } catch (error) {
+              sendJson({ ok: false, error: `写入 config.json 失败：${error?.message ?? error}` }, 500);
+            }
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/llm-providers/models') {
+            const body = await readBody();
+            const res = await llmProviderService.fetchProviderModels({
+              providerId: typeof body.providerId === 'string' ? body.providerId : '',
+              draftProvider: body.draftProvider && typeof body.draftProvider === 'object' ? body.draftProvider : null,
+              signal: decisionShutdown.signal,
+            });
+            sendJson(res, res.ok ? 200 : 400);
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/llm-providers/test') {
+            const body = await readBody();
+            const res = await llmProviderService.testProviderModel({
+              providerId: typeof body.providerId === 'string' ? body.providerId : '',
+              modelId: typeof body.modelId === 'string' ? body.modelId : '',
+              draftProvider: body.draftProvider && typeof body.draftProvider === 'object' ? body.draftProvider : null,
+              draftModel: body.draftModel && typeof body.draftModel === 'object' ? body.draftModel : null,
+              signal: decisionShutdown.signal,
+            });
+            sendJson(res, res.ok ? 200 : 400);
+            return;
+          }
+          sendJson({ ok: false, error: '未知模型供应商接口' }, 404);
           return;
         }
         if (url.pathname === '/api/memory/organizer') {

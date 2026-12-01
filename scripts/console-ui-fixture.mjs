@@ -10,6 +10,7 @@ import { composePresetPromptModules, normalizePresetPromptModules, PRESET_PROMPT
 import { DESKTOP_AGENT_PROMPT_TEMPLATE_DEFAULTS, normalizeDesktopAgentPromptTemplates } from '../src/desktop-agent-prompt-templates.js';
 import { DECISION_PROVIDERS, DECISION_MODEL_CATALOG } from '../src/decision-client.js';
 import { normalizeDecisionConfig, validateDecisionSettingsInput } from '../src/decision-service.js';
+import { createLlmProviderService, normalizeLlmProvidersConfig, validateProviderInput, validateRoutesInput } from '../src/llm-providers.js';
 
 export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const timestamp = '2026-09-20T08:30:00.000Z';
@@ -198,6 +199,7 @@ export function makeFixtureState() {
       decision: { ok: true, usedModel: 'gemini-decision-1', latencyMs: 320, action: 'ignore', confidence: 0.91, relevance: 0.12, interestScore: 0.18, wouldSuppress: true },
       groundTruth: { outcome: 'silent', didReadGroup: false, replyCount: 0, stickerCount: 0, replyLatencyMs: null, replyTexts: [], replyStickers: [] },
     }],
+    llmProviders: normalizeLlmProvidersConfig(null),
   };
 }
 
@@ -206,6 +208,11 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
   const file = htmlPath || resolve(projectRoot, 'public/console.html');
   await readFile(file); // Fail early rather than displaying a broken preview.
   const state = makeFixtureState();
+  state.llmProvidersService = createLlmProviderService({
+    stateDir: '',
+    getConfig: () => state.llmProviders,
+    readDsh: () => '',
+  });
   const sleepScheduleStatus = () => ({
     ok: true, schedule: { ...state.desktopAgentSleepSchedule }, timeZone: state.desktopAgentSleepTimeZone,
     nextSleepAt: state.desktopAgentSleepSchedule.enabled ? state.desktopAgentNextSleepAt : null,
@@ -288,7 +295,23 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           case '/api/memory/status': return json({ ok: true, memory: { ...state.memorySettings, serviceInstalled: true, gatewayReachable: true, configured: true } });
           case '/api/memory/settings': return json({ ok: true, settings: state.memorySettings });
           case '/api/memory/providers': return json({ ok: true, providers: state.memoryProviders });
-          case '/api/decision/status': return json({ ok: true, decision: state.decision });
+          case '/api/decision/status': {
+            const reg = state.llmProvidersService.getStatus();
+            return json({
+              ok: true,
+              decision: {
+                ...state.decision,
+                catalog: {
+                  ...state.decision.catalog,
+                  registryProviders: reg.providers,
+                  registryDecisionModels: reg.decisionModels,
+                  registryLlmModels: reg.llmModels,
+                },
+              },
+            });
+          }
+          case '/api/llm-providers':
+            return json({ ok: true, registry: state.llmProvidersService.getStatus() });
           case '/api/decision/traces': {
             const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit')) || 50));
             return json({
@@ -651,7 +674,9 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           case '/api/decision/settings': {
             let validated;
             try {
-              validated = validateDecisionSettingsInput(body, state.decision.config);
+              validated = validateDecisionSettingsInput(body, state.decision.config, {
+                providerIds: state.llmProviders.providers.map(p => p.id),
+              });
             } catch (error) {
               return json({ ok: false, error: error?.message ?? '决策设置无效' }, 400);
             }
@@ -677,6 +702,45 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
             state.decisionDryRunTraces = [];
             state.decision.dryRunTraces.count = 0;
             return json({ ok: true, cleared: true, decision: state.decision });
+          case '/api/llm-providers/provider': {
+            let validated;
+            try { validated = validateProviderInput(body, state.llmProviders); }
+            catch (error) { return json({ ok: false, error: error?.message ?? '供应商无效' }, 400); }
+            state.llmProviders = validated.nextConfig;
+            return json({ ok: true, provider: validated.provider, registry: state.llmProvidersService.getStatus() });
+          }
+          case '/api/llm-providers/provider/delete': {
+            const id = String(body?.id || '').trim().toLowerCase();
+            state.llmProviders = { ...state.llmProviders, providers: state.llmProviders.providers.filter(p => p.id !== id) };
+            return json({ ok: true, registry: state.llmProvidersService.getStatus() });
+          }
+          case '/api/llm-providers/routes': {
+            let validated;
+            try { validated = validateRoutesInput(body, state.llmProviders); }
+            catch (error) { return json({ ok: false, error: error?.message ?? '路由无效' }, 400); }
+            state.llmProviders = validated.nextConfig;
+            return json({ ok: true, registry: state.llmProvidersService.getStatus() });
+          }
+          case '/api/llm-providers/models': {
+            return json({
+              ok: true,
+              url: 'https://example.invalid/v1/models',
+              keySource: 'secrets',
+              latencyMs: 180,
+              models: [
+                { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', ownedBy: 'google' },
+                { id: 'gemini-4-argon', label: 'Gemini 4 Argon', ownedBy: 'google' },
+                { id: 'qwen3.8-flash', label: '', ownedBy: 'qwen' },
+                { id: 'deepseek-v4.1-flash', label: '', ownedBy: 'deepseek' },
+              ],
+            });
+          }
+          case '/api/llm-providers/test': {
+            const kind = body?.draftModel?.kind === 'decision' ? 'decision' : 'llm';
+            return json(kind === 'decision'
+              ? { ok: true, kind: 'decision', model: body?.modelId || 'gemini-decision-1', keySource: 'env', latencyMs: 210, action: 'ignore', confidence: 0.95 }
+              : { ok: true, kind: 'llm', model: body?.modelId || 'gemini-4-argon', returnedModel: body?.modelId || 'gemini-4-argon', keySource: 'secrets', latencyMs: 650, usage: { totalTokens: 48 }, preview: '{"ok":true,"ping":"pong"}' });
+          }
         }
       }
       unknownRequests.push({ method, path });

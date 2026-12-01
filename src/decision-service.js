@@ -57,8 +57,10 @@ function strictStringField(value, label, { maxLen = 160, required = false, allow
   return s;
 }
 
+const CUSTOM_PROVIDER_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
 /** Normalize raw config.json decision object into safe bounded defaults. */
-export function normalizeDecisionConfig(raw) {
+export function normalizeDecisionConfig(raw, { providerIds = null } = {}) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const rawUsage = input.usageGuard && typeof input.usageGuard === 'object' ? input.usageGuard : {};
   const rawBreakers = input.breakers && typeof input.breakers === 'object' ? input.breakers : {};
@@ -68,12 +70,21 @@ export function normalizeDecisionConfig(raw) {
   const rawCurator = rawModules.memoryCurator && typeof rawModules.memoryCurator === 'object' ? rawModules.memoryCurator : {};
   const rawSticker = rawModules.stickerFilter && typeof rawModules.stickerFilter === 'object' ? rawModules.stickerFilter : {};
 
-  const provider = ['opencode-go', 'opencode-console', 'custom'].includes(input.provider)
-    ? input.provider
-    : 'opencode-go';
-  const roleProvider = ['opencode-go', 'opencode-console', 'memory_llm', 'custom', 'off'].includes(rawRole.provider)
-    ? rawRole.provider
-    : 'opencode-go';
+  const allowedMain = (val) => {
+    const s = String(val ?? '').trim();
+    if (['opencode-go', 'opencode-console', 'custom'].includes(s)) return true;
+    if (Array.isArray(providerIds)) return providerIds.includes(s);
+    return CUSTOM_PROVIDER_SLUG_RE.test(s) && !['memory_llm', 'off', '__custom__', 'dsh'].includes(s);
+  };
+  const allowedRole = (val) => {
+    const s = String(val ?? '').trim();
+    if (['opencode-go', 'opencode-console', 'memory_llm', 'custom', 'off'].includes(s)) return true;
+    if (Array.isArray(providerIds)) return providerIds.includes(s);
+    return CUSTOM_PROVIDER_SLUG_RE.test(s) && !['__custom__', 'dsh'].includes(s);
+  };
+
+  const provider = allowedMain(input.provider) ? String(input.provider).trim() : 'opencode-go';
+  const roleProvider = allowedRole(rawRole.provider) ? String(rawRole.provider).trim() : 'opencode-go';
 
   const thresholdCandidate = rawBreakers.threshold ?? rawBreakers.policyThreshold ?? rawBreakers.rateLimitThreshold;
   const legacyMaxImg = rawGroup.maxHotImages !== undefined || rawGroup.maxColdImages !== undefined
@@ -143,12 +154,13 @@ export function normalizeDecisionConfig(raw) {
 }
 
 /** Validate WebUI POST payload and separate secrets from non-secret config. */
-export function validateDecisionSettingsInput(body, currentConfig) {
+export function validateDecisionSettingsInput(body, currentConfig, { providerIds = [] } = {}) {
   const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
-  const cur = normalizeDecisionConfig(currentConfig);
+  const extraIds = Array.isArray(providerIds) ? providerIds.map((id) => String(id ?? '').trim()).filter(Boolean) : [];
+  const cur = normalizeDecisionConfig(currentConfig, { providerIds: extraIds });
 
   const provider = strictStringField(input.provider ?? cur.provider, '供应商预设', { maxLen: 64, required: true, allowEmpty: false });
-  if (!['opencode-go', 'opencode-console', 'custom'].includes(provider)) {
+  if (!['opencode-go', 'opencode-console', 'custom', ...extraIds].includes(provider)) {
     throw new Error(`不支持的决策供应商：${provider}`);
   }
   const endpoint = strictStringField(input.endpoint ?? cur.endpoint, '自定义决策端点', { maxLen: 2048 });
@@ -165,7 +177,7 @@ export function validateDecisionSettingsInput(body, currentConfig) {
 
   const rawRole = input.roleProfile && typeof input.roleProfile === 'object' ? input.roleProfile : {};
   const roleProvider = strictStringField(rawRole.provider ?? cur.roleProfile.provider, '角色提炼供应商', { maxLen: 64, required: true, allowEmpty: false });
-  if (!['opencode-go', 'opencode-console', 'memory_llm', 'custom', 'off'].includes(roleProvider)) {
+  if (!['opencode-go', 'opencode-console', 'memory_llm', 'custom', 'off', ...extraIds].includes(roleProvider)) {
     throw new Error(`不支持的角色提炼供应商：${roleProvider}`);
   }
   const roleModel = strictStringField(rawRole.model ?? cur.roleProfile.model, '角色提炼模型 ID', {
@@ -338,6 +350,7 @@ function formatCuratorStatePayload(group) {
 export function createDecisionService({
   stateDir,
   getConfig,
+  llmProviders = null,
   readActiveRole = () => null,
   readMemoryLlmProvider = () => null,
   atomicWriteJson,
@@ -548,8 +561,48 @@ export function createDecisionService({
     return normalizeDecisionConfig(typeof getConfig === 'function' ? getConfig() : {});
   }
 
+  function resolveMainTarget(cfg, overrideProviderId = '') {
+    const targetId = String(overrideProviderId || cfg.provider || 'opencode-go').trim();
+    const reg = targetId && targetId !== 'custom' && typeof llmProviders?.resolveProvider === 'function'
+      ? llmProviders.resolveProvider(targetId)
+      : null;
+    if (reg) {
+      const legacy = targetId === cfg.provider && (secrets.mainText || cfg.apiKey)
+        ? resolveDecisionApiKey({ ...cfg, provider: reg.isOpenCode ? reg.preset : 'custom' }, { secretText: secrets.mainText, defaultEnv: 'OPENCODE_API_KEY' })
+        : null;
+      const key = legacy?.key || reg.key || '';
+      const source = legacy?.key ? legacy.source : (reg.key ? (reg.keySource || 'provider-registry') : 'none');
+      const matchedEnv = legacy?.key ? (legacy.matchedEnv || '') : (reg.matchedEnv || '');
+      return {
+        providerId: reg.id,
+        wireProvider: reg.isOpenCode ? reg.preset : 'custom',
+        wireEndpoint: reg.isOpenCode ? '' : (reg.systemOneUrl || (targetId === cfg.provider ? cfg.endpoint : '')),
+        isOpenCode: Boolean(reg.isOpenCode),
+        supportsUsageGuard: reg.preset === 'opencode-go',
+        key,
+        source,
+        matchedEnv,
+      };
+    }
+    const cred = resolveDecisionApiKey(
+      { ...cfg, provider: targetId },
+      { secretText: secrets.mainText, defaultEnv: 'OPENCODE_API_KEY' }
+    );
+    return {
+      providerId: targetId,
+      wireProvider: DECISION_PROVIDERS[targetId] ? targetId : 'custom',
+      wireEndpoint: DECISION_PROVIDERS[targetId] && targetId !== 'custom' ? '' : cfg.endpoint,
+      isOpenCode: Boolean(DECISION_PROVIDERS[targetId]?.isOpenCode),
+      supportsUsageGuard: Boolean(DECISION_PROVIDERS[targetId]?.supportsUsageGuard),
+      key: cred.key,
+      source: cred.source,
+      matchedEnv: cred.matchedEnv,
+    };
+  }
+
   function resolveMainCredential(cfg) {
-    return resolveDecisionApiKey(cfg, { secretText: secrets.mainText, defaultEnv: 'OPENCODE_API_KEY' });
+    const target = resolveMainTarget(cfg);
+    return { key: target.key, source: target.source, matchedEnv: target.matchedEnv };
   }
 
   function resolveRoleSourceConfig(cfg) {
@@ -561,6 +614,7 @@ export function createDecisionService({
       return {
         enabled: true,
         provider: 'memory_llm',
+        wireProvider: 'custom',
         endpoint: mem.endpoint,
         model: rp.model && rp.model !== 'gemini-4-argon' ? rp.model : mem.model,
         key: mem.key || '',
@@ -573,10 +627,32 @@ export function createDecisionService({
       return {
         enabled: Boolean(rp.endpoint && rp.model),
         provider: 'custom',
+        wireProvider: 'custom',
         endpoint: rp.endpoint,
         model: rp.model,
         key: cred.key || '',
         keySource: cred.source,
+        timeoutMs: rp.timeoutMs,
+        maxChars: rp.maxChars,
+      };
+    }
+    const reg = typeof llmProviders?.resolveProvider === 'function' ? llmProviders.resolveProvider(rp.provider) : null;
+    if (reg) {
+      const roleOverride = rp.apiKey || secrets.roleText || rp.apiKeyEnv
+        ? resolveDecisionApiKey({ ...rp, provider: reg.isOpenCode ? reg.preset : 'custom' }, { secretText: secrets.roleText, defaultEnv: rp.apiKeyEnv || cfg.apiKeyEnv })
+        : null;
+      const key = roleOverride?.key || reg.key || (reg.isOpenCode ? resolveMainCredential(cfg).key : '');
+      const keySource = roleOverride?.key ? roleOverride.source : (reg.key ? reg.keySource : (reg.isOpenCode ? resolveMainCredential(cfg).source : 'none'));
+      const wireProvider = reg.isOpenCode ? reg.preset : 'custom';
+      const endpoint = reg.isOpenCode ? '' : reg.chatCompletionsUrl;
+      return {
+        enabled: Boolean((reg.isOpenCode ? key : endpoint) && rp.model),
+        provider: reg.id,
+        wireProvider,
+        endpoint,
+        model: rp.model,
+        key,
+        keySource,
         timeoutMs: rp.timeoutMs,
         maxChars: rp.maxChars,
       };
@@ -588,6 +664,7 @@ export function createDecisionService({
     return {
       enabled: Boolean(roleCred.key && rp.model),
       provider: rp.provider,
+      wireProvider: rp.provider,
       endpoint: '',
       model: rp.model,
       key: roleCred.key,
@@ -598,7 +675,8 @@ export function createDecisionService({
   }
 
   async function refreshUsageGuardIfNeeded(cfg, key, force = false, signal) {
-    if (cfg.provider !== 'opencode-go' || !cfg.usageGuard.enabled || !key) {
+    const mainTarget = resolveMainTarget(cfg);
+    if (!mainTarget.supportsUsageGuard || !cfg.usageGuard.enabled || !key) {
       return null;
     }
     const t = now();
@@ -621,8 +699,14 @@ export function createDecisionService({
     }
   }
 
-  function prepareStateForModel(state, modelId) {
-    if (typeof state === 'string' || modelSupportsImages(modelId)) {
+  function prepareStateForModel(state, modelId, providerId = '') {
+    const regModel = providerId && typeof llmProviders?.resolveModel === 'function'
+      ? llmProviders.resolveModel(providerId, modelId)?.model
+      : null;
+    const supportsImg = typeof regModel?.supportsImages === 'boolean'
+      ? regModel.supportsImages
+      : modelSupportsImages(modelId);
+    if (typeof state === 'string' || supportsImg) {
       return { payloadState: state, strippedImages: false };
     }
     if (!Array.isArray(state)) return { payloadState: state, strippedImages: false };
@@ -713,8 +797,9 @@ export function createDecisionService({
     signal,
   }) {
     const cfg = cfgNow();
-    const { key } = resolveMainCredential(cfg);
-    if (!key && cfg.provider !== 'custom') {
+    const mainTarget = resolveMainTarget(cfg);
+    const { key } = mainTarget;
+    if (!key && mainTarget.isOpenCode) {
       metrics.failOpenCount += 1;
       scheduleMetricsSave();
       return { ok: false, failOpen: true, reason: 'missing_api_key' };
@@ -727,7 +812,7 @@ export function createDecisionService({
       return { ok: false, failOpen: true, reason: 'quota_paused' };
     }
 
-    if (cfg.provider === 'opencode-go' && cfg.usageGuard.enabled) {
+    if (mainTarget.supportsUsageGuard && cfg.usageGuard.enabled) {
       const usageStatus = await refreshUsageGuardIfNeeded(cfg, key, false, signal);
       if (usageStatus && usageStatus.maxPercent >= cfg.usageGuard.pauseAtPercent) {
         metrics.failOpenCount += 1;
@@ -743,12 +828,12 @@ export function createDecisionService({
     const gate = checkBreakerState(policyKey, rateKey, t);
 
     const invokeModel = async (targetModel, { asFallback = false, fallbackReason = '' } = {}) => {
-      const { payloadState, strippedImages } = prepareStateForModel(state, targetModel);
+      const { payloadState, strippedImages } = prepareStateForModel(state, targetModel, mainTarget.providerId);
       metrics.totalCalls += 1;
       if (asFallback) metrics.fallbackCalls += 1;
       const res = await callSystemOne({
-        provider: cfg.provider,
-        endpoint: cfg.endpoint,
+        provider: mainTarget.wireProvider,
+        endpoint: mainTarget.wireEndpoint,
         key,
         model: targetModel,
         state: payloadState,
@@ -915,7 +1000,7 @@ export function createDecisionService({
       let usedSource = sourceCfg.provider;
       if (sourceCfg.enabled) {
         attempt = await distillRoleProfileText({
-          provider: sourceCfg.provider === 'memory_llm' ? 'custom' : sourceCfg.provider,
+          provider: sourceCfg.wireProvider || (sourceCfg.provider === 'memory_llm' ? 'custom' : sourceCfg.provider),
           endpoint: sourceCfg.endpoint,
           key: sourceCfg.key,
           model: sourceCfg.model,
@@ -1766,15 +1851,21 @@ export function createDecisionService({
 
   async function testConnection(options = {}) {
     const cfg = cfgNow();
-    const provider = typeof options.provider === 'string' && DECISION_PROVIDERS[options.provider]
-      ? options.provider
+    const requestedProvider = typeof options.provider === 'string' && options.provider.trim()
+      ? options.provider.trim()
       : cfg.provider;
-    const endpoint = typeof options.endpoint === 'string'
+    const reg = requestedProvider !== 'custom' && typeof llmProviders?.resolveProvider === 'function'
+      ? llmProviders.resolveProvider(requestedProvider)
+      : null;
+    const provider = reg
+      ? (reg.isOpenCode ? reg.preset : 'custom')
+      : (DECISION_PROVIDERS[requestedProvider] ? requestedProvider : (DECISION_PROVIDERS[cfg.provider] ? cfg.provider : 'custom'));
+    const endpoint = typeof options.endpoint === 'string' && options.endpoint.trim()
       ? cleanTextField(options.endpoint, 2048, '')
-      : cfg.endpoint;
+      : (reg ? (reg.isOpenCode ? '' : reg.systemOneUrl) : cfg.endpoint);
     const apiKeyEnv = typeof options.apiKeyEnv === 'string'
       ? (cleanTextField(options.apiKeyEnv, 128, '') || 'OPENCODE_API_KEY')
-      : cfg.apiKeyEnv;
+      : (reg?.apiKeyEnv || cfg.apiKeyEnv);
     const draftVal = typeof options.draftKey === 'string'
       ? cleanTextField(options.draftKey, 4096, '')
       : '';
@@ -1782,7 +1873,9 @@ export function createDecisionService({
       ? { key: draftVal, source: 'draft', matchedEnv: '' }
       : (options.clearApiKey === true
           ? resolveDecisionApiKey({ ...cfg, provider, endpoint, apiKey: '', apiKeyEnv }, { secretText: '', defaultEnv: 'OPENCODE_API_KEY' })
-          : resolveDecisionApiKey({ ...cfg, provider, endpoint, apiKeyEnv }, { secretText: secrets.mainText, defaultEnv: 'OPENCODE_API_KEY' }));
+          : (reg && !secrets.mainText && reg.key
+              ? { key: reg.key, source: reg.keySource || 'provider-registry', matchedEnv: reg.matchedEnv || '' }
+              : resolveDecisionApiKey({ ...cfg, provider, endpoint, apiKeyEnv }, { secretText: secrets.mainText, defaultEnv: 'OPENCODE_API_KEY' })));
     const { key, source, matchedEnv } = cred;
     if (!key && provider !== 'custom') {
       return { ok: false, error: `未找到可用的 ${apiKeyEnv}（及 OPENCODE_GO_API_KEY）凭据；请在上方填写 API Key、设置环境变量，或在 DSH 凭据中配置` };
@@ -1843,7 +1936,8 @@ export function createDecisionService({
 
   function getStatus() {
     const cfg = cfgNow();
-    const mainCred = resolveMainCredential(cfg);
+    const mainTarget = resolveMainTarget(cfg);
+    const mainCred = { key: mainTarget.key, source: mainTarget.source, matchedEnv: mainTarget.matchedEnv };
     const active = typeof readActiveRole === 'function' ? readActiveRole() : null;
     const roleName = String(active?.name ?? '').trim();
     const activeHash = active?.content ? sha256Hex(active.content) : '';
@@ -1852,6 +1946,7 @@ export function createDecisionService({
       secretText: secrets.roleText,
       defaultEnv: cfg.roleProfile.apiKeyEnv || cfg.apiKeyEnv,
     });
+    const registryStatus = typeof llmProviders?.getStatus === 'function' ? llmProviders.getStatus() : null;
     const t = now();
     const activeBreakers = [];
     for (const entry of breakers.values()) {
@@ -1885,7 +1980,7 @@ export function createDecisionService({
         apiKeySource: mainCred.source,
         apiKeyEnvMatched: mainCred.matchedEnv || '',
         roleApiKeyConfigured: Boolean(roleCred.key || roleSourceCfg.key),
-        roleApiKeySource: cfg.roleProfile.apiKey || secrets.roleText || cfg.roleProfile.apiKeyEnv ? roleCred.source : mainCred.source,
+        roleApiKeySource: roleSourceCfg.keySource || (cfg.roleProfile.apiKey || secrets.roleText || cfg.roleProfile.apiKeyEnv ? roleCred.source : mainCred.source),
         roleApiKeyEnvMatched: (cfg.roleProfile.apiKey || secrets.roleText || cfg.roleProfile.apiKeyEnv ? roleCred.matchedEnv : mainCred.matchedEnv) || '',
         roleMemoryLlmReady: Boolean(typeof readMemoryLlmProvider === 'function' && readMemoryLlmProvider()?.configured),
       },
@@ -1899,7 +1994,7 @@ export function createDecisionService({
         source: roleProfileCache && roleProfileCache.roleName === roleName ? roleProfileCache.source : '',
       },
       usageGuard: {
-        supported: Boolean(DECISION_PROVIDERS[cfg.provider]?.supportsUsageGuard),
+        supported: Boolean(mainTarget.supportsUsageGuard),
         lastStatus: usageGuardCache.status,
         fetchedAt: usageGuardCache.fetchedAt,
       },
@@ -1924,6 +2019,9 @@ export function createDecisionService({
       catalog: {
         providers: Object.values(DECISION_PROVIDERS),
         models: DECISION_MODEL_CATALOG,
+        registryProviders: registryStatus?.providers ?? [],
+        registryDecisionModels: registryStatus?.decisionModels ?? [],
+        registryLlmModels: registryStatus?.llmModels ?? [],
       },
     };
   }

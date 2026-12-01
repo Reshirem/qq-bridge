@@ -2675,7 +2675,7 @@ marketEl('PackItems').addEventListener('click', event => {
 });
 
 const consolePages = {
-  overview: '运行总览', sessions: '主会话', persona: '人格与提示词', model: '模型设置', decision: '决策模型',
+  overview: '运行总览', sessions: '主会话', persona: '人格与提示词', model: '模型设置', providers: '供应商与模型', decision: '决策模型',
   'social-v2': 'QQ 消息', people: '人物画像', 'qq-settings': '提醒与发送',
   memory: '长期记忆', 'memory-organizer': '整理任务', 'memory-settings': '记忆服务设置',
   learning: '后台学习', slang: '黑话记录', stickers: '聊天表情', 'market-stickers': '商城表情',
@@ -3547,6 +3547,9 @@ async function loadPage(page, force = false) {
       jobs.push(loadDevStatus());
       if (loadForms) jobs.push(loadDevModels(false));
       break;
+    case 'providers':
+      jobs.push(refreshLlmProviders(loadForms));
+      break;
     case 'decision':
       jobs.push(refreshDecisionStatus(loadForms));
       break;
@@ -3685,6 +3688,764 @@ document.getElementById('memorySave').addEventListener('click', () => saveMemory
 document.getElementById('memoryReplace').addEventListener('click', () => saveMemory(true));
 document.getElementById('memoryDelete').addEventListener('click', deleteMemory);
 document.getElementById('memoryClear').addEventListener('click', resetMemoryEditor);
+// ── 统一桥接模型供应商与后台模型分配 ────────────────────────────────────────
+let llmRegistryData = null;
+let llmEditingProviderId = '';
+let llmDraftModels = [];
+let llmFetchedModels = [];
+let llmFetchedSelectedIds = new Set();
+let llmFetchedExistingIds = new Set();
+
+function llmEl(id) { return document.getElementById(id); }
+
+function formatLlmCredSource(src, matched) {
+  const names = {
+    secrets: '供应商密钥库',
+    'decision-secrets': '决策密钥库',
+    'provider-registry': '供应商密钥库',
+    config: 'config.json',
+    env: '环境变量',
+    'dsh-credentials': 'DSH 凭据库',
+    draft: '本次输入',
+    none: '未配置',
+  };
+  const label = names[src] || src || '未配置';
+  return matched ? `${label} (${matched})` : label;
+}
+
+function syncLlmProviderEditorVisibility() {
+  const preset = llmEl('llmProvPreset').value;
+  llmEl('llmProvCustomUrls').hidden = preset !== 'custom';
+}
+
+function syncLlmRoutesVisibility() {
+  const pairs = [
+    ['llmRouteCuratorMode', 'llmRouteCuratorFields'],
+    ['llmRouteLearnTextMode', 'llmRouteLearnTextFields'],
+    ['llmRouteLearnVisionMode', 'llmRouteLearnVisionFields'],
+  ];
+  for (const [modeId, fieldsId] of pairs) {
+    llmEl(fieldsId).hidden = llmEl(modeId).value !== 'provider';
+  }
+}
+
+function readDraftProviderPayload() {
+  return {
+    id: llmEl('llmProvId').value.trim().toLowerCase(),
+    name: llmEl('llmProvName').value.trim(),
+    preset: llmEl('llmProvPreset').value,
+    baseUrl: llmEl('llmProvBaseUrl').value.trim(),
+    systemOneUrl: llmEl('llmProvSystemOneUrl').value.trim(),
+    apiKey: llmEl('llmProvApiKey').value,
+    clearApiKey: llmEl('llmProvClearApiKey').checked,
+    apiKeyEnv: llmEl('llmProvApiKeyEnv').value.trim(),
+    models: llmDraftModels.map((m) => ({
+      id: String(m.id ?? '').trim(),
+      label: String(m.label ?? '').trim(),
+      kind: m.kind === 'decision' ? 'decision' : 'llm',
+      supportsImages: m.supportsImages !== false,
+      reasoningEffort: String(m.reasoningEffort ?? '').trim(),
+      temperature: m.temperature === '' || m.temperature === null || m.temperature === undefined ? null : Number(m.temperature),
+      maxTokens: m.maxTokens === '' || m.maxTokens === null || m.maxTokens === undefined ? null : Number(m.maxTokens),
+    })),
+  };
+}
+
+async function testDraftLlmModel(index) {
+  const msg = llmEl('llmProvTestMsg');
+  const draftModel = llmDraftModels[index];
+  if (!draftModel || !String(draftModel.id || '').trim()) {
+    msg.textContent = '❌ 请先填写模型 ID 再测试';
+    msg.className = 'meta err';
+    return;
+  }
+  const draftProvider = readDraftProviderPayload();
+  msg.textContent = `正在测试 ${draftModel.id}（${draftModel.kind === 'decision' ? '决策模型' : '大语言模型'}）…`;
+  msg.className = 'meta';
+  try {
+    const r = await api('/api/llm-providers/test', 'POST', {
+      providerId: draftProvider.id,
+      modelId: draftModel.id.trim(),
+      draftProvider,
+      draftModel: { id: draftModel.id.trim(), kind: draftModel.kind === 'decision' ? 'decision' : 'llm' },
+    });
+    if (!r.ok) throw new Error(r.error || '测试失败');
+    const src = formatLlmCredSource(r.keySource, r.matchedEnv);
+    if (r.kind === 'decision') {
+      msg.textContent = `✅ 决策模型连通成功（${r.model}，${r.latencyMs}ms，来源=${src}，判定=${r.action}(${Number(r.confidence || 0).toFixed(2)})）`;
+    } else {
+      const tokens = r.usage?.totalTokens ? `，tokens=${r.usage.totalTokens}` : '';
+      msg.textContent = `✅ 大语言模型连通成功（${r.returnedModel || r.model}，${r.latencyMs}ms，来源=${src}${tokens}，返回=${r.preview || 'ok'}）`;
+    }
+    msg.className = 'meta ok';
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '测试失败');
+    msg.className = 'meta err';
+  }
+}
+
+function renderProviderModelRows() {
+  const container = llmEl('llmProvModelsList');
+  container.textContent = '';
+  if (!llmDraftModels.length) {
+    const empty = document.createElement('p');
+    empty.className = 'meta';
+    empty.textContent = '当前尚未添加模型，点上方「+ 添加模型」新增。';
+    container.append(empty);
+    return;
+  }
+  llmDraftModels.forEach((item, index) => {
+    const box = document.createElement('div');
+    box.style.cssText = 'border:1px solid var(--border, #d0d7de);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px';
+
+    const row1 = document.createElement('div');
+    row1.className = 'row';
+    row1.style.gap = '8px';
+
+    const idWrap = document.createElement('label');
+    idWrap.style.flex = '1 1 200px';
+    idWrap.textContent = '模型 ID';
+    const idInput = document.createElement('input');
+    idInput.type = 'text';
+    idInput.maxLength = 160;
+    idInput.placeholder = '如 gemini-4-hydrogen / gemini-decision-1';
+    idInput.value = item.id || '';
+    idInput.addEventListener('input', () => { item.id = idInput.value; });
+    idWrap.append(idInput);
+
+    const labelWrap = document.createElement('label');
+    labelWrap.style.flex = '1 1 160px';
+    labelWrap.textContent = '备注名（可选）';
+    const labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.maxLength = 120;
+    labelInput.placeholder = '便于区分的显示名';
+    labelInput.value = item.label || '';
+    labelInput.addEventListener('input', () => { item.label = labelInput.value; });
+    labelWrap.append(labelInput);
+
+    row1.append(idWrap, labelWrap);
+
+    const row2 = document.createElement('div');
+    row2.className = 'row';
+    row2.style.cssText = 'gap:12px;align-items:center;flex-wrap:wrap';
+
+    const radioGroupName = `llmModelKind_${index}`;
+    const llmRadioLabel = document.createElement('label');
+    llmRadioLabel.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:0;cursor:pointer';
+    const llmRadio = document.createElement('input');
+    llmRadio.type = 'radio';
+    llmRadio.name = radioGroupName;
+    llmRadio.value = 'llm';
+    llmRadio.checked = item.kind !== 'decision';
+    llmRadioLabel.append(llmRadio, document.createTextNode('大语言模型'));
+
+    const decRadioLabel = document.createElement('label');
+    decRadioLabel.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:0;cursor:pointer';
+    const decRadio = document.createElement('input');
+    decRadio.type = 'radio';
+    decRadio.name = radioGroupName;
+    decRadio.value = 'decision';
+    decRadio.checked = item.kind === 'decision';
+    decRadioLabel.append(decRadio, document.createTextNode('决策模型'));
+
+    const imgLabel = document.createElement('label');
+    imgLabel.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:0;cursor:pointer';
+    const imgCheck = document.createElement('input');
+    imgCheck.type = 'checkbox';
+    imgCheck.checked = item.supportsImages !== false;
+    imgCheck.addEventListener('change', () => { item.supportsImages = imgCheck.checked; });
+    imgLabel.append(imgCheck, document.createTextNode('支持图片'));
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'small';
+    testBtn.textContent = '测试连通';
+    testBtn.addEventListener('click', () => { void testDraftLlmModel(index); });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'small danger';
+    delBtn.textContent = '移除';
+    delBtn.addEventListener('click', () => {
+      llmDraftModels.splice(index, 1);
+      renderProviderModelRows();
+    });
+
+    row2.append(llmRadioLabel, decRadioLabel, imgLabel, testBtn, delBtn);
+
+    const row3 = document.createElement('div');
+    row3.className = 'row';
+    row3.style.gap = '8px';
+    row3.hidden = item.kind === 'decision';
+
+    const effortWrap = document.createElement('label');
+    effortWrap.style.flex = '1 1 120px';
+    effortWrap.textContent = '思考强度（可选）';
+    const effortInput = document.createElement('input');
+    effortInput.type = 'text';
+    effortInput.maxLength = 32;
+    effortInput.placeholder = '留空默认，如 low / medium / high';
+    effortInput.value = item.reasoningEffort || '';
+    effortInput.addEventListener('input', () => { item.reasoningEffort = effortInput.value; });
+    effortWrap.append(effortInput);
+
+    const tempWrap = document.createElement('label');
+    tempWrap.style.flex = '0 1 110px';
+    tempWrap.textContent = '温度（可选）';
+    const tempInput = document.createElement('input');
+    tempInput.type = 'number';
+    tempInput.min = '0';
+    tempInput.max = '2';
+    tempInput.step = '0.05';
+    tempInput.placeholder = '默认';
+    tempInput.value = item.temperature === null || item.temperature === undefined ? '' : String(item.temperature);
+    tempInput.addEventListener('input', () => { item.temperature = tempInput.value; });
+    tempWrap.append(tempInput);
+
+    const maxWrap = document.createElement('label');
+    maxWrap.style.flex = '0 1 130px';
+    maxWrap.textContent = '最大输出（可选）';
+    const maxInput = document.createElement('input');
+    maxInput.type = 'number';
+    maxInput.min = '64';
+    maxInput.max = '65535';
+    maxInput.step = '256';
+    maxInput.placeholder = '默认';
+    maxInput.value = item.maxTokens === null || item.maxTokens === undefined ? '' : String(item.maxTokens);
+    maxInput.addEventListener('input', () => { item.maxTokens = maxInput.value; });
+    maxWrap.append(maxInput);
+
+    row3.append(effortWrap, tempWrap, maxWrap);
+
+    const onKindChange = (nextKind) => {
+      item.kind = nextKind;
+      row3.hidden = nextKind === 'decision';
+    };
+    llmRadio.addEventListener('change', () => { if (llmRadio.checked) onKindChange('llm'); });
+    decRadio.addEventListener('change', () => { if (decRadio.checked) onKindChange('decision'); });
+
+    box.append(row1, row2, row3);
+    container.append(box);
+  });
+}
+
+function resetLlmProviderEditor() {
+  llmEditingProviderId = '';
+  llmEl('llmProvEditorTitle').textContent = '新建供应商与模型';
+  const idEl = llmEl('llmProvId');
+  idEl.value = '';
+  idEl.readOnly = false;
+  llmEl('llmProvName').value = '';
+  llmEl('llmProvPreset').value = 'custom';
+  llmEl('llmProvBaseUrl').value = '';
+  llmEl('llmProvSystemOneUrl').value = '';
+  llmEl('llmProvApiKey').value = '';
+  llmEl('llmProvClearApiKey').checked = false;
+  llmEl('llmProvApiKeyEnv').value = '';
+  llmEl('llmProvCredHint').textContent = '新建供应商：填写地址、密钥并添加至少一个模型。';
+  llmEl('llmProvSaveMsg').textContent = '';
+  llmEl('llmProvTestMsg').textContent = '';
+  llmDraftModels = [{ id: '', label: '', kind: 'llm', supportsImages: true, reasoningEffort: '', temperature: null, maxTokens: null }];
+  syncLlmProviderEditorVisibility();
+  renderProviderModelRows();
+}
+
+function loadProviderIntoEditor(provider) {
+  llmEditingProviderId = provider.id;
+  llmEl('llmProvEditorTitle').textContent = `正在编辑：${provider.name}（${provider.id}）`;
+  const idEl = llmEl('llmProvId');
+  idEl.value = provider.id;
+  idEl.readOnly = true;
+  llmEl('llmProvName').value = provider.name || provider.id;
+  llmEl('llmProvPreset').value = provider.preset || 'custom';
+  llmEl('llmProvBaseUrl').value = provider.baseUrl || '';
+  llmEl('llmProvSystemOneUrl').value = provider.systemOneUrl || '';
+  llmEl('llmProvApiKey').value = '';
+  llmEl('llmProvClearApiKey').checked = false;
+  llmEl('llmProvApiKeyEnv').value = provider.apiKeyEnv || '';
+  llmEl('llmProvCredHint').textContent = `当前凭据：${provider.credentialConfigured ? `已就绪（来源：${formatLlmCredSource(provider.credentialSource, provider.matchedEnv)}，不回显）` : '尚未配置'} ｜ 聊天端点：${provider.effectiveChatUrl || '未设置'}${provider.effectiveSystemOneUrl ? ` ｜ 决策端点：${provider.effectiveSystemOneUrl}` : ''}`;
+  llmEl('llmProvSaveMsg').textContent = '';
+  llmEl('llmProvTestMsg').textContent = '';
+  llmDraftModels = (provider.models || []).map((m) => ({ ...m }));
+  syncLlmProviderEditorVisibility();
+  renderProviderModelRows();
+  llmEl('llmProviderEditorDetails').open = true;
+}
+
+function renderLlmProvidersList(providers) {
+  const list = llmEl('llmProvidersList');
+  list.textContent = '';
+  if (!providers.length) {
+    const empty = document.createElement('p');
+    empty.className = 'meta';
+    empty.textContent = '尚未配置任何供应商，点上方「新建供应商」添加。';
+    list.append(empty);
+    return;
+  }
+  for (const provider of providers) {
+    const item = document.createElement('div');
+    item.className = 'persona-item';
+    item.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:10px';
+
+    const top = document.createElement('div');
+    top.className = 'row';
+    top.style.cssText = 'justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap';
+    const title = document.createElement('strong');
+    title.textContent = `${provider.name} (${provider.id})`;
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    actions.style.gap = '6px';
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'small';
+    editBtn.textContent = '编辑';
+    editBtn.addEventListener('click', () => loadProviderIntoEditor(provider));
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'small danger';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', () => { void deleteLlmProvider(provider); });
+    actions.append(editBtn, delBtn);
+    top.append(title, actions);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const keyBadge = provider.credentialConfigured
+      ? `密钥已就绪(${formatLlmCredSource(provider.credentialSource, provider.matchedEnv)})`
+      : '未配置密钥';
+    meta.textContent = `${provider.presetLabel || provider.preset} ｜ ${keyBadge}`;
+
+    const modelWrap = document.createElement('div');
+    modelWrap.className = 'meta';
+    if (!provider.models?.length) {
+      modelWrap.textContent = '模型：（暂无）';
+    } else {
+      modelWrap.textContent = '模型：' + provider.models
+        .map((m) => `[${m.kind === 'decision' ? '决策' : '大语言'}${m.supportsImages ? '·图' : ''}] ${m.id}`)
+        .join('  ');
+    }
+
+    item.append(top, meta, modelWrap);
+    list.append(item);
+  }
+}
+
+function populateLlmRouteModelSelect(selectId, models, selectedProviderId, selectedModelId, { allowEmpty = false, emptyLabel = '不使用备选', visionHint = false } = {}) {
+  const select = llmEl(selectId);
+  select.textContent = '';
+  if (allowEmpty) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = emptyLabel;
+    select.append(opt);
+  }
+  const ordered = visionHint
+    ? [...models].sort((a, b) => Number(b.supportsImages) - Number(a.supportsImages))
+    : models;
+  for (const m of ordered) {
+    const opt = document.createElement('option');
+    opt.value = `${m.providerId}::${m.modelId}`;
+    const imgTag = m.supportsImages ? ' · 支持图片' : ' · 纯文本';
+    opt.textContent = `${m.providerName} / ${m.modelId}${m.label && m.label !== m.modelId ? `（${m.label}）` : ''}${imgTag}`;
+    select.append(opt);
+  }
+  const target = selectedProviderId && selectedModelId ? `${selectedProviderId}::${selectedModelId}` : '';
+  if (target && [...select.options].some((o) => o.value === target)) {
+    select.value = target;
+  } else if (allowEmpty) {
+    select.value = '';
+  } else if (select.options.length > 0) {
+    select.selectedIndex = 0;
+  }
+}
+
+function splitRouteModelValue(val) {
+  const raw = String(val || '');
+  const idx = raw.indexOf('::');
+  if (idx <= 0) return { providerId: '', modelId: '' };
+  return { providerId: raw.slice(0, idx), modelId: raw.slice(idx + 2) };
+}
+
+function renderLlmRoutesForm(registry) {
+  const routes = registry?.routes || {};
+  const llmModels = registry?.llmModels || [];
+  const specs = [
+    { key: 'memoryCurator', mode: 'llmRouteCuratorMode', model: 'llmRouteCuratorModel', fb: 'llmRouteCuratorFallback', timeout: 'llmRouteCuratorTimeout', vision: false },
+    { key: 'chatLearningText', mode: 'llmRouteLearnTextMode', model: 'llmRouteLearnTextModel', fb: 'llmRouteLearnTextFallback', timeout: 'llmRouteLearnTextTimeout', vision: false },
+    { key: 'chatLearningVision', mode: 'llmRouteLearnVisionMode', model: 'llmRouteLearnVisionModel', fb: 'llmRouteLearnVisionFallback', timeout: 'llmRouteLearnVisionTimeout', vision: true },
+  ];
+  for (const spec of specs) {
+    const r = routes[spec.key] || {};
+    llmEl(spec.mode).value = r.mode === 'dsh' ? 'dsh' : 'provider';
+    populateLlmRouteModelSelect(spec.model, llmModels, r.providerId, r.modelId, { allowEmpty: false, visionHint: spec.vision });
+    populateLlmRouteModelSelect(spec.fb, llmModels, r.fallbackProviderId, r.fallbackModelId, { allowEmpty: true, emptyLabel: '不使用备选模型', visionHint: spec.vision });
+    llmEl(spec.timeout).value = Number(r.timeoutMs || 120000);
+  }
+  syncLlmRoutesVisibility();
+}
+
+async function refreshLlmProviders(loadForm = true) {
+  const statusEl = llmEl('llmProvidersStatusText');
+  try {
+    const resp = await api('/api/llm-providers');
+    if (!resp.ok || !resp.registry) throw new Error(resp.error || '无法读取供应商列表');
+    llmRegistryData = resp.registry;
+    const providers = resp.registry.providers || [];
+    const llmCount = (resp.registry.llmModels || []).length;
+    const decCount = (resp.registry.decisionModels || []).length;
+    statusEl.textContent = `已配置 ${providers.length} 个供应商 ｜ 大语言模型 ${llmCount} 个 · 决策模型 ${decCount} 个`;
+    statusEl.className = 'meta ok';
+    renderLlmProvidersList(providers);
+    if (loadForm) {
+      const existing = providers.find((p) => p.id === llmEditingProviderId) || providers[0];
+      if (existing) loadProviderIntoEditor(existing);
+      else resetLlmProviderEditor();
+      renderLlmRoutesForm(resp.registry);
+    }
+  } catch (error) {
+    statusEl.textContent = '读取供应商失败：' + (error?.message || '未知错误');
+    statusEl.className = 'meta err';
+  }
+}
+
+async function saveLlmProvider() {
+  const btn = llmEl('llmProvSaveBtn');
+  const msg = llmEl('llmProvSaveMsg');
+  btn.disabled = true;
+  msg.textContent = '正在保存供应商…';
+  msg.className = 'meta';
+  try {
+    const payload = readDraftProviderPayload();
+    const resp = await api('/api/llm-providers/provider', 'POST', payload);
+    if (!resp.ok) throw new Error(resp.error || '保存失败');
+    llmEditingProviderId = resp.provider?.id || payload.id;
+    await refreshLlmProviders(true);
+    msg.textContent = `✅ 供应商「${resp.provider?.name || payload.name}」已保存`;
+    msg.className = 'meta ok';
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '保存失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteLlmProvider(provider) {
+  if (!confirm(`确认删除供应商「${provider.name}」（${provider.id}）及其本地保存的密钥？`)) return;
+  const msg = llmEl('llmProvSaveMsg');
+  try {
+    const resp = await api('/api/llm-providers/provider/delete', 'POST', { id: provider.id });
+    if (!resp.ok) throw new Error(resp.error || '删除失败');
+    if (llmEditingProviderId === provider.id) llmEditingProviderId = '';
+    await refreshLlmProviders(true);
+    msg.textContent = `✅ 已删除供应商「${provider.name}」`;
+    msg.className = 'meta ok';
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '删除失败');
+    msg.className = 'meta err';
+  }
+}
+
+async function saveLlmRoutes() {
+  const btn = llmEl('llmRoutesSaveBtn');
+  const msg = llmEl('llmRoutesSaveMsg');
+  btn.disabled = true;
+  msg.textContent = '正在保存后台模型分配…';
+  msg.className = 'meta';
+  try {
+    const buildOne = (modeId, modelId, fbId, timeoutId) => {
+      const mode = llmEl(modeId).value;
+      const primary = splitRouteModelValue(llmEl(modelId).value);
+      const fb = splitRouteModelValue(llmEl(fbId).value);
+      return {
+        mode,
+        providerId: mode === 'provider' ? primary.providerId : '',
+        modelId: mode === 'provider' ? primary.modelId : '',
+        fallbackProviderId: mode === 'provider' ? fb.providerId : '',
+        fallbackModelId: mode === 'provider' ? fb.modelId : '',
+        timeoutMs: Number(llmEl(timeoutId).value),
+      };
+    };
+    const resp = await api('/api/llm-providers/routes', 'POST', {
+      routes: {
+        memoryCurator: buildOne('llmRouteCuratorMode', 'llmRouteCuratorModel', 'llmRouteCuratorFallback', 'llmRouteCuratorTimeout'),
+        chatLearningText: buildOne('llmRouteLearnTextMode', 'llmRouteLearnTextModel', 'llmRouteLearnTextFallback', 'llmRouteLearnTextTimeout'),
+        chatLearningVision: buildOne('llmRouteLearnVisionMode', 'llmRouteLearnVisionModel', 'llmRouteLearnVisionFallback', 'llmRouteLearnVisionTimeout'),
+      },
+    });
+    if (!resp.ok) throw new Error(resp.error || '保存失败');
+    await refreshLlmProviders(false);
+    renderLlmRoutesForm(resp.registry);
+    msg.textContent = '✅ 后台任务模型分配已保存并生效';
+    msg.className = 'meta ok';
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '保存失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+llmEl('llmProvidersRefreshBtn').addEventListener('click', () => { void refreshLlmProviders(true); });
+llmEl('llmProvidersNewBtn').addEventListener('click', () => {
+  resetLlmProviderEditor();
+  llmEl('llmProviderEditorDetails').open = true;
+  llmEl('llmProvId').focus();
+});
+llmEl('llmProvPreset').addEventListener('change', syncLlmProviderEditorVisibility);
+llmEl('llmProvClearApiKey').addEventListener('change', (event) => {
+  if (event.target.checked) llmEl('llmProvApiKey').value = '';
+});
+llmEl('llmProvAddModelBtn').addEventListener('click', () => {
+  llmDraftModels.push({ id: '', label: '', kind: 'llm', supportsImages: true, reasoningEffort: '', temperature: null, maxTokens: null });
+  renderProviderModelRows();
+});
+
+function updateFetchModelsCount() {
+  const countEl = llmEl('llmFetchModelsCount');
+  const confirmBtn = llmEl('llmFetchModelsConfirmBtn');
+  const n = llmFetchedSelectedIds.size;
+  const existingNonEmpty = llmDraftModels.filter((m) => String(m.id ?? '').trim()).length;
+  countEl.textContent = `已选 ${n} 个新模型（当前已有 ${existingNonEmpty} 个，上限 64 个）`;
+  confirmBtn.disabled = n === 0;
+}
+
+function getFilteredFetchedModels() {
+  const q = llmEl('llmFetchModelsSearch').value.trim().toLowerCase();
+  if (!q) return llmFetchedModels;
+  return llmFetchedModels.filter((m) =>
+    m.id.toLowerCase().includes(q)
+    || (m.label && m.label.toLowerCase().includes(q))
+    || (m.ownedBy && m.ownedBy.toLowerCase().includes(q))
+  );
+}
+
+function renderFetchModelsDialogList() {
+  const list = llmEl('llmFetchModelsList');
+  list.textContent = '';
+  const visible = getFilteredFetchedModels();
+  if (!visible.length) {
+    const empty = document.createElement('p');
+    empty.className = 'meta';
+    empty.style.padding = '8px';
+    empty.textContent = llmFetchedModels.length ? '没有匹配筛选条件的模型。' : '接口未返回任何模型。';
+    list.append(empty);
+    updateFetchModelsCount();
+    return;
+  }
+  for (const item of visible) {
+    const exists = llmFetchedExistingIds.has(item.id);
+    const row = document.createElement('label');
+    row.className = 'console-dialog-item' + (exists ? ' is-existing' : '');
+
+    const left = document.createElement('span');
+    left.style.cssText = 'display:inline-flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.disabled = exists;
+    cb.checked = !exists && llmFetchedSelectedIds.has(item.id);
+    cb.addEventListener('change', () => {
+      if (cb.checked) llmFetchedSelectedIds.add(item.id);
+      else llmFetchedSelectedIds.delete(item.id);
+      llmEl('llmFetchModelsErr').hidden = true;
+      updateFetchModelsCount();
+    });
+    const textWrap = document.createElement('span');
+    textWrap.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+    const strong = document.createElement('strong');
+    strong.textContent = item.id;
+    textWrap.append(strong);
+    if (item.label && item.label !== item.id) {
+      const sub = document.createElement('span');
+      sub.className = 'meta';
+      sub.textContent = `（${item.label}）`;
+      textWrap.append(sub);
+    }
+    left.append(cb, textWrap);
+
+    const right = document.createElement('span');
+    right.className = 'meta';
+    right.style.cssText = 'flex:0 0 auto;white-space:nowrap';
+    right.textContent = exists ? '已存在（跳过不覆盖）' : (item.ownedBy || '大语言模型');
+
+    row.append(left, right);
+    list.append(row);
+  }
+  updateFetchModelsCount();
+}
+
+function closeFetchModelsDialog() {
+  const dlg = llmEl('llmFetchModelsDialog');
+  if (dlg.open) dlg.close();
+}
+
+async function openFetchModelsDialog() {
+  const btn = llmEl('llmProvFetchModelsBtn');
+  const msg = llmEl('llmProvTestMsg');
+  const draftProvider = readDraftProviderPayload();
+  btn.disabled = true;
+  msg.textContent = '正在从 API 获取模型列表…';
+  msg.className = 'meta';
+  try {
+    const r = await api('/api/llm-providers/models', 'POST', {
+      providerId: draftProvider.id,
+      draftProvider,
+    });
+    if (!r.ok) throw new Error(r.error || '拉取模型列表失败');
+    llmFetchedModels = Array.isArray(r.models) ? r.models : [];
+    llmFetchedExistingIds = new Set(llmDraftModels.map((m) => String(m.id ?? '').trim()).filter(Boolean));
+    llmFetchedSelectedIds = new Set();
+    llmEl('llmFetchModelsSearch').value = '';
+    llmEl('llmFetchModelsErr').hidden = true;
+    const src = formatLlmCredSource(r.keySource, r.matchedEnv);
+    llmEl('llmFetchModelsMeta').textContent = `共获取到 ${llmFetchedModels.length} 个模型（${r.latencyMs}ms，来源=${src}，${r.url || ''}）；已存在的模型会自动跳过不覆盖。`;
+    renderFetchModelsDialogList();
+    msg.textContent = `✅ 已获取 ${llmFetchedModels.length} 个模型，请在弹窗中勾选添加`;
+    msg.className = 'meta ok';
+    const dlg = llmEl('llmFetchModelsDialog');
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+    llmEl('llmFetchModelsSearch').focus();
+  } catch (error) {
+    msg.textContent = '❌ ' + (error?.message || '拉取模型列表失败');
+    msg.className = 'meta err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+llmEl('llmProvFetchModelsBtn').addEventListener('click', () => { void openFetchModelsDialog(); });
+llmEl('llmFetchModelsSearch').addEventListener('input', renderFetchModelsDialogList);
+llmEl('llmFetchModelsSelectAllBtn').addEventListener('click', () => {
+  for (const item of getFilteredFetchedModels()) {
+    if (!llmFetchedExistingIds.has(item.id)) llmFetchedSelectedIds.add(item.id);
+  }
+  llmEl('llmFetchModelsErr').hidden = true;
+  renderFetchModelsDialogList();
+});
+llmEl('llmFetchModelsClearBtn').addEventListener('click', () => {
+  for (const item of getFilteredFetchedModels()) llmFetchedSelectedIds.delete(item.id);
+  llmEl('llmFetchModelsErr').hidden = true;
+  renderFetchModelsDialogList();
+});
+llmEl('llmFetchModelsCloseBtn').addEventListener('click', closeFetchModelsDialog);
+llmEl('llmFetchModelsCancelBtn').addEventListener('click', closeFetchModelsDialog);
+llmEl('llmFetchModelsDialog').addEventListener('click', (event) => {
+  if (event.target === llmEl('llmFetchModelsDialog')) closeFetchModelsDialog();
+});
+llmEl('llmFetchModelsConfirmBtn').addEventListener('click', () => {
+  const existingSet = new Set(llmDraftModels.map((m) => String(m.id ?? '').trim()).filter(Boolean));
+  const toAdd = [];
+  let skipped = 0;
+  for (const item of llmFetchedModels) {
+    if (!llmFetchedSelectedIds.has(item.id)) continue;
+    if (existingSet.has(item.id)) {
+      skipped += 1;
+      continue;
+    }
+    existingSet.add(item.id);
+    toAdd.push({
+      id: item.id,
+      label: item.label || '',
+      kind: 'llm',
+      supportsImages: true,
+      reasoningEffort: '',
+      temperature: null,
+      maxTokens: null,
+    });
+  }
+  const nonEmptyCount = llmDraftModels.filter((m) => String(m.id ?? '').trim()).length;
+  if (nonEmptyCount + toAdd.length > 64) {
+    const errEl = llmEl('llmFetchModelsErr');
+    errEl.textContent = `单个供应商最多配置 64 个模型（当前已有 ${nonEmptyCount} 个，本次选择 ${toAdd.length} 个），请减少勾选数量。`;
+    errEl.hidden = false;
+    return;
+  }
+  // Drop untouched empty placeholder rows when importing real models, keeping all existing models intact.
+  if (toAdd.length) {
+    llmDraftModels = llmDraftModels.filter((m) => String(m.id ?? '').trim());
+    llmDraftModels.push(...toAdd);
+    renderProviderModelRows();
+  }
+  closeFetchModelsDialog();
+  const msg = llmEl('llmProvTestMsg');
+  msg.textContent = `✅ 已添加 ${toAdd.length} 个新模型${skipped ? `（跳过 ${skipped} 个已存在模型）` : ''}，请检查类型并点「保存供应商」`;
+  msg.className = 'meta ok';
+});
+llmEl('llmProvSaveBtn').addEventListener('click', () => { void saveLlmProvider(); });
+llmEl('llmProvResetBtn').addEventListener('click', resetLlmProviderEditor);
+for (const modeId of ['llmRouteCuratorMode', 'llmRouteLearnTextMode', 'llmRouteLearnVisionMode']) {
+  llmEl(modeId).addEventListener('change', syncLlmRoutesVisibility);
+}
+llmEl('llmRoutesSaveBtn').addEventListener('click', () => { void saveLlmRoutes(); });
+
+// ── 决策模型预筛与角色唤醒画像（/api/decision/*） ────────────────────────────
+let decisionCatalogSnapshot = null;
+
+function mergeProviderOptionsForDecision(registryProviders) {
+  const mainSel = decisionEl('decisionProvider');
+  const prevMain = mainSel.value;
+  mainSel.textContent = '';
+  const seenMain = new Set();
+  const addOpt = (sel, value, label) => {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = label;
+    sel.append(opt);
+  };
+  for (const p of Array.isArray(registryProviders) ? registryProviders : []) {
+    if (!p?.id || seenMain.has(p.id)) continue;
+    const hasDec = (p.models || []).some((m) => m.kind === 'decision') || p.isOpenCode || Boolean(p.effectiveSystemOneUrl);
+    if (!hasDec) continue;
+    seenMain.add(p.id);
+    addOpt(mainSel, p.id, `${p.name}（${p.presetLabel || p.preset}）`);
+  }
+  if (!seenMain.has('opencode-go')) addOpt(mainSel, 'opencode-go', 'OpenCode Go（默认・包月免会话头）');
+  if (!seenMain.has('opencode-console')) addOpt(mainSel, 'opencode-console', 'OpenCode Console（按量扩展）');
+  addOpt(mainSel, 'custom', '独立自定义 HTTPS 端点');
+  if ([...mainSel.options].some((o) => o.value === prevMain)) mainSel.value = prevMain;
+
+  const roleSel = decisionEl('decisionRoleProvider');
+  const prevRole = roleSel.value;
+  roleSel.textContent = '';
+  const seenRole = new Set();
+  for (const p of Array.isArray(registryProviders) ? registryProviders : []) {
+    if (!p?.id || seenRole.has(p.id)) continue;
+    const hasLlm = (p.models || []).some((m) => m.kind === 'llm') || p.isOpenCode || Boolean(p.effectiveChatUrl);
+    if (!hasLlm) continue;
+    seenRole.add(p.id);
+    addOpt(roleSel, p.id, `${p.name}（供应商库・${p.presetLabel || p.preset}）`);
+  }
+  if (!seenRole.has('opencode-go')) addOpt(roleSel, 'opencode-go', 'OpenCode Go（默认・真实头直连）');
+  if (!seenRole.has('opencode-console')) addOpt(roleSel, 'opencode-console', 'OpenCode Console（按量直连）');
+  addOpt(roleSel, 'memory_llm', '复用长期记忆 LLM（A_Memorix providers.llm）');
+  addOpt(roleSel, 'custom', '独立自定义 OpenAI 兼容端点');
+  addOpt(roleSel, 'off', '关闭（仅向决策模型传当前角色名）');
+  if ([...roleSel.options].some((o) => o.value === prevRole)) roleSel.value = prevRole;
+}
+
+function decisionModelsForSelectedProvider(baseItems, providerId, kind = 'decision') {
+  const regList = kind === 'llm'
+    ? (decisionCatalogSnapshot?.registryLlmModels || [])
+    : (decisionCatalogSnapshot?.registryDecisionModels || []);
+  const matching = regList
+    .filter((m) => m.providerId === providerId)
+    .map((m) => ({
+      id: m.modelId,
+      label: `${m.modelId}${m.label && m.label !== m.modelId ? `（${m.label}）` : ''}（供应商库${m.supportsImages ? '·图' : ''}）`,
+    }));
+  const seen = new Set(matching.map((m) => m.id));
+  const merged = [...matching];
+  for (const item of Array.isArray(baseItems) ? baseItems : []) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 function decisionEl(id) { return document.getElementById(id); }
 
 function populateDecisionModelSelect(selectId, wrapId, customId, items, currentValue, { allowEmpty = false, emptyLabel = '不使用兜底（直接放行）' } = {}) {
@@ -3884,13 +4645,14 @@ async function refreshDecisionStatus(loadForm = true) {
     const cred = data.credentials || {};
     const rp = data.roleProfile || {};
     const cat = data.catalog?.models || {};
+    decisionCatalogSnapshot = data.catalog || {};
 
     statusEl.textContent = cfg.enabled
       ? `已启用（${cfg.provider}）｜ 群聊:${cfg.modules?.groupWake?.enabled ? (cfg.modules.groupWake.dryRun ? '旁路' : '生效') : '关'} · 旧记忆:${cfg.modules?.memoryCurator?.enabled ? (cfg.modules.memoryCurator.dryRun ? '旁路' : '生效') : '关'} · 表情筛:${cfg.modules?.stickerFilter?.enabled ? (cfg.modules.stickerFilter.dryRun ? '旁路' : '生效') : '关'}`
       : '未启用（主流程保持原逻辑运行）';
     statusEl.className = cfg.enabled ? 'meta ok' : 'meta';
 
-    const sourceNames = { secrets: '控制台密钥库', config: 'config.json', env: '环境变量', 'dsh-credentials': 'DSH 凭据库', draft: '本次输入', none: '未配置' };
+    const sourceNames = { secrets: '控制台密钥库', 'provider-registry': '供应商密钥库', 'decision-secrets': '决策密钥库', config: 'config.json', env: '环境变量', 'dsh-credentials': 'DSH 凭据库', draft: '本次输入', none: '未配置' };
     const formatCredSource = (src, matched) => {
       const label = sourceNames[src] || src;
       return matched ? `${label} (${matched})` : label;
@@ -3903,6 +4665,7 @@ async function refreshDecisionStatus(loadForm = true) {
     decisionEl('decisionRolePreviewText').textContent = rp.profileText || '（暂无缓存摘要；启用并配置好密钥后会在换卡/改卡时自动提炼）';
 
     if (loadForm) {
+      mergeProviderOptionsForDecision(data.catalog?.registryProviders || []);
       decisionEl('decisionEnabled').checked = cfg.enabled === true;
       decisionEl('decisionProvider').value = cfg.provider || 'opencode-go';
       decisionEl('decisionEndpoint').value = cfg.endpoint || '';
@@ -3918,7 +4681,8 @@ async function refreshDecisionStatus(loadForm = true) {
 
       const rpCfg = cfg.roleProfile || {};
       decisionEl('decisionRoleProvider').value = rpCfg.provider || 'opencode-go';
-      populateDecisionModelSelect('decisionRoleModelSelect', 'decisionRoleModelCustomWrap', 'decisionRoleModelCustom', cat.roleProfile || [], rpCfg.model || 'gemini-4-argon');
+      const roleModelItems = decisionModelsForSelectedProvider(cat.roleProfile || [], decisionEl('decisionRoleProvider').value, 'llm');
+      populateDecisionModelSelect('decisionRoleModelSelect', 'decisionRoleModelCustomWrap', 'decisionRoleModelCustom', roleModelItems, rpCfg.model || 'gemini-4-argon');
       decisionEl('decisionRoleFallbackMemory').checked = rpCfg.fallbackToMemoryLlm !== false;
       decisionEl('decisionRoleMaxChars').value = Number(rpCfg.maxChars || 800);
       decisionEl('decisionRoleTimeoutMs').value = Number(rpCfg.timeoutMs || 15000);
@@ -3927,11 +4691,13 @@ async function refreshDecisionStatus(loadForm = true) {
       decisionEl('decisionRoleClearApiKey').checked = false;
       decisionEl('decisionRoleApiKeyEnv').value = rpCfg.apiKeyEnv || '';
 
+      const selectedDecProvider = decisionEl('decisionProvider').value;
       const gw = cfg.modules?.groupWake || {};
       decisionEl('decisionWakeEnabled').checked = gw.enabled === true;
       decisionEl('decisionWakeDryRun').checked = gw.dryRun !== false;
-      populateDecisionModelSelect('decisionWakeModelSelect', 'decisionWakeModelCustomWrap', 'decisionWakeModelCustom', cat.groupWake || [], gw.model || 'gemini-decision-1');
-      populateDecisionModelSelect('decisionWakeFallbackSelect', 'decisionWakeFallbackCustomWrap', 'decisionWakeFallbackCustom', cat.groupWake || [], gw.fallbackModel ?? 'jev-1.14', { allowEmpty: true });
+      const gwItems = decisionModelsForSelectedProvider(cat.groupWake || [], selectedDecProvider, 'decision');
+      populateDecisionModelSelect('decisionWakeModelSelect', 'decisionWakeModelCustomWrap', 'decisionWakeModelCustom', gwItems, gw.model || 'gemini-decision-1');
+      populateDecisionModelSelect('decisionWakeFallbackSelect', 'decisionWakeFallbackCustomWrap', 'decisionWakeFallbackCustom', gwItems, gw.fallbackModel ?? 'jev-1.14', { allowEmpty: true });
       decisionEl('decisionWakeIgnoreConfidence').value = Number(gw.ignoreConfidence ?? 0.78);
       decisionEl('decisionWakeContextMessages').value = Number(gw.contextMessages ?? 10);
       decisionEl('decisionWakeIncludeImages').checked = gw.includeImages !== false;
@@ -3941,16 +4707,18 @@ async function refreshDecisionStatus(loadForm = true) {
       const mc = cfg.modules?.memoryCurator || {};
       decisionEl('decisionCuratorEnabled').checked = mc.enabled === true;
       decisionEl('decisionCuratorDryRun').checked = mc.dryRun !== false;
-      populateDecisionModelSelect('decisionCuratorModelSelect', 'decisionCuratorModelCustomWrap', 'decisionCuratorModelCustom', cat.memoryCurator || [], mc.model || 'jev-1.14');
-      populateDecisionModelSelect('decisionCuratorFallbackSelect', 'decisionCuratorFallbackCustomWrap', 'decisionCuratorFallbackCustom', cat.memoryCurator || [], mc.fallbackModel ?? '', { allowEmpty: true });
+      const mcItems = decisionModelsForSelectedProvider(cat.memoryCurator || [], selectedDecProvider, 'decision');
+      populateDecisionModelSelect('decisionCuratorModelSelect', 'decisionCuratorModelCustomWrap', 'decisionCuratorModelCustom', mcItems, mc.model || 'jev-1.14');
+      populateDecisionModelSelect('decisionCuratorFallbackSelect', 'decisionCuratorFallbackCustomWrap', 'decisionCuratorFallbackCustom', mcItems, mc.fallbackModel ?? '', { allowEmpty: true });
       decisionEl('decisionCuratorSkipAssistant').checked = mc.skipAssistantOrigin !== false;
       decisionEl('decisionCuratorKeepConfidence').value = Number(mc.keepConfidence ?? 0.65);
 
       const sf = cfg.modules?.stickerFilter || {};
       decisionEl('decisionStickerEnabled').checked = sf.enabled === true;
       decisionEl('decisionStickerDryRun').checked = sf.dryRun !== false;
-      populateDecisionModelSelect('decisionStickerModelSelect', 'decisionStickerModelCustomWrap', 'decisionStickerModelCustom', cat.stickerFilter || [], sf.model || 'gpt-6-luna-decision');
-      populateDecisionModelSelect('decisionStickerFallbackSelect', 'decisionStickerFallbackCustomWrap', 'decisionStickerFallbackCustom', cat.stickerFilter || [], sf.fallbackModel ?? 'gemini-decision-1', { allowEmpty: true });
+      const sfItems = decisionModelsForSelectedProvider(cat.stickerFilter || [], selectedDecProvider, 'decision');
+      populateDecisionModelSelect('decisionStickerModelSelect', 'decisionStickerModelCustomWrap', 'decisionStickerModelCustom', sfItems, sf.model || 'gpt-6-luna-decision');
+      populateDecisionModelSelect('decisionStickerFallbackSelect', 'decisionStickerFallbackCustomWrap', 'decisionStickerFallbackCustom', sfItems, sf.fallbackModel ?? 'gemini-decision-1', { allowEmpty: true });
       decisionEl('decisionStickerRejectConfidence').value = Number(sf.rejectConfidence ?? 0.85);
       decisionEl('decisionStickerMaxProb').value = Number(sf.maxStickerProb ?? 0.20);
       decisionEl('decisionStickerMaxDim').value = Number(sf.maxDimension ?? 512);
@@ -4053,8 +4821,28 @@ async function saveDecisionSettings() {
 
 document.getElementById('decisionRefresh').addEventListener('click', () => refreshDecisionStatus(true));
 document.getElementById('decisionSaveBtn').addEventListener('click', saveDecisionSettings);
-document.getElementById('decisionProvider').addEventListener('change', syncDecisionFieldVisibility);
-document.getElementById('decisionRoleProvider').addEventListener('change', syncDecisionFieldVisibility);
+document.getElementById('decisionProvider').addEventListener('change', () => {
+  const p = decisionEl('decisionProvider').value;
+  const cat = decisionCatalogSnapshot?.models || {};
+  const repop = (selId, wrapId, customId, base, allowEmpty) => {
+    const cur = readDecisionModelSelect(selId, customId);
+    populateDecisionModelSelect(selId, wrapId, customId, decisionModelsForSelectedProvider(base, p, 'decision'), cur, { allowEmpty });
+  };
+  repop('decisionWakeModelSelect', 'decisionWakeModelCustomWrap', 'decisionWakeModelCustom', cat.groupWake || [], false);
+  repop('decisionWakeFallbackSelect', 'decisionWakeFallbackCustomWrap', 'decisionWakeFallbackCustom', cat.groupWake || [], true);
+  repop('decisionCuratorModelSelect', 'decisionCuratorModelCustomWrap', 'decisionCuratorModelCustom', cat.memoryCurator || [], false);
+  repop('decisionCuratorFallbackSelect', 'decisionCuratorFallbackCustomWrap', 'decisionCuratorFallbackCustom', cat.memoryCurator || [], true);
+  repop('decisionStickerModelSelect', 'decisionStickerModelCustomWrap', 'decisionStickerModelCustom', cat.stickerFilter || [], false);
+  repop('decisionStickerFallbackSelect', 'decisionStickerFallbackCustomWrap', 'decisionStickerFallbackCustom', cat.stickerFilter || [], true);
+  syncDecisionFieldVisibility();
+});
+document.getElementById('decisionRoleProvider').addEventListener('change', () => {
+  const p = decisionEl('decisionRoleProvider').value;
+  const cat = decisionCatalogSnapshot?.models || {};
+  const cur = readDecisionModelSelect('decisionRoleModelSelect', 'decisionRoleModelCustom');
+  populateDecisionModelSelect('decisionRoleModelSelect', 'decisionRoleModelCustomWrap', 'decisionRoleModelCustom', decisionModelsForSelectedProvider(cat.roleProfile || [], p, 'llm'), cur);
+  syncDecisionFieldVisibility();
+});
 for (const selId of [
   'decisionRoleModelSelect',
   'decisionWakeModelSelect',

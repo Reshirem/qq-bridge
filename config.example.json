@@ -207,5 +207,83 @@
         "maxDimension": 512
       }
     }
+  },
+  "llmProviders": {
+    "providers": [
+      {
+        "id": "opencode-go",
+        "name": "OpenCode Go",
+        "preset": "opencode-go",
+        "baseUrl": "",
+        "systemOneUrl": "",
+        "apiKeyEnv": "OPENCODE_API_KEY",
+        "models": [
+          {
+            "id": "gemini-4-argon",
+            "label": "Gemini 4 Argon",
+            "kind": "llm",
+            "supportsImages": true
+          },
+          {
+            "id": "qwen3.8-flash",
+            "label": "Qwen 3.8 Flash",
+            "kind": "llm",
+            "supportsImages": false
+          },
+          {
+            "id": "gemini-decision-1",
+            "label": "Gemini Decision 1",
+            "kind": "decision",
+            "supportsImages": true
+          },
+          {
+            "id": "jev-1.14",
+            "label": "Jev 1.14",
+            "kind": "decision",
+            "supportsImages": false
+          },
+          {
+            "id": "gpt-6-luna-decision",
+            "label": "GPT-6 Luna Decision",
+            "kind": "decision",
+            "supportsImages": true
+          }
+        ]
+      }
+    ],
+    "routes": {
+      "memoryCurator": {
+        "mode": "provider",
+        "providerId": "opencode-go",
+        "modelId": "gemini-4-argon",
+        "fallbackProviderId": "",
+        "fallbackModelId": "",
+        "timeoutMs": 120000
+      },
+      "chatLearningText": {
+        "mode": "provider",
+        "providerId": "opencode-go",
+        "modelId": "gemini-4-argon",
+        "fallbackProviderId": "",
+        "fallbackModelId": "",
+        "timeoutMs": 120000
+      },
+      "chatLearningVision": {
+        "mode": "provider",
+        "providerId": "opencode-go",
+        "modelId": "gemini-4-argon",
+        "fallbackProviderId": "",
+        "fallbackModelId": "",
+        "timeoutMs": 180000
+      },
+      "memoryOrganizer": {
+        "mode": "dsh",
+        "providerId": "",
+        "modelId": "",
+        "fallbackProviderId": "",
+        "fallbackModelId": "",
+        "timeoutMs": 180000
+      }
+    }
   }
 }

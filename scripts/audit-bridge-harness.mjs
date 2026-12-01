@@ -36,6 +36,7 @@ import * as learningSessions from '../src/learning-sessions.js';
 import * as memoryCurator from '../src/memory-curator.js';
 import * as memoryOrganizer from '../src/memory-organizer.js';
 import * as decisionServiceModule from '../src/decision-service.js';
+import * as llmProvidersModule from '../src/llm-providers.js';
 import { createModelCatalog } from '../src/model-catalog.js';
 import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
@@ -231,7 +232,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
   return {
     closeUnreadStore: () => { dshMcp.close(); tokenLedger.close(); qqPeople?.flush(); closeQQUnreadStore(); }, sendStickerV2, startConsoleServer, refreshBridgeSettings, api, bot,
     syncStickerLibrary, getStickerImageData, visibleStickers, qqPeople,
-    learningWorker, runVisualLearning, analyzeCuratorGroup, decisionService, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, resolveMemoryOrganizerModel, memoryOrganizerPatchText,
+    learningWorker, runVisualLearning, analyzeCuratorGroup, decisionService, llmProviderService, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, resolveMemoryOrganizerModel, memoryOrganizerPatchText,
     chunkMemoryOrganizerEvents,
     ensureDesktopAgentSession, recreateDesktopAgentSession, getSocialV2State, checkDsh,
     isDshReady() { return dshReady; },
@@ -310,6 +311,8 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
     }),
     openNativeReminders, NativeQQ: FakeBot, qqChannelConfig, ...markdown, ...qqCard, ...sensitive, ...autonomyPolicy, ...devTasks, ...devModels, ...qqMessageReference, ...safeFetch, ...forward, ...sticker,
     ...backgroundSessions, ...learningRunner, MARKET_PAGE_SIZE, ...chatLearning, ...qqPeopleModule, ...learningAssets, ...learningApi, ...learningSessions, ...memoryOrganizer, ...memoryCurator, ...decisionServiceModule,
+    ...llmProvidersModule,
+    createLlmProviderService: (opts) => llmProvidersModule.createLlmProviderService({ readDsh: () => '', ...opts }),
     memoryOrganizerDesktopProvider: () => null, memoryOrganizerCliLaunch: () => ({command:'fixture-dsh',args:[],env:{},shell:false}), ...sleepSchedule, ...dshDiagnostics,
     createModelCatalog, ...modelPrices, ...tokenLedger, ...memorixGateway, createStickerMemory, createMarketPacks, localMarketPackIds, analyzeMarketPack, ...presetPrompt, ...desktopAgentPromptTemplates,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。

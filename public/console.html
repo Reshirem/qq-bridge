@@ -51,6 +51,7 @@
       <a href="#sessions" data-view="sessions">会话与记录</a>
       <a href="#persona" data-view="persona">人格与提示词</a>
       <a href="#model" data-view="model">模型设置</a>
+      <a href="#providers" data-view="providers">供应商与模型</a>
       <a href="#decision" data-view="decision">决策模型</a>
     </nav>
     <nav class="section-tabs" data-group="social-v2" aria-label="QQ 消息" hidden>
@@ -746,6 +747,155 @@
           </div>
         </div>
       </details>
+    </section>
+<section id="section-llm-providers" data-page="providers" hidden class="card span-all">
+      <div class="memory-heading">
+        <div>
+          <h2>模型供应商与模型库</h2>
+          <p id="llmProvidersStatusText" class="meta" role="status">正在读取供应商列表…</p>
+        </div>
+        <div class="row">
+          <button id="llmProvidersNewBtn" type="button" class="small primary">新建供应商</button>
+          <button id="llmProvidersRefreshBtn" type="button" class="small">刷新</button>
+        </div>
+      </div>
+      <div class="layer-note">
+        <strong>统一供应商层（决策模型与桥接后台任务共用）</strong>
+        <p>在这里统一维护供应商地址、API Key 和模型列表。每个模型默认为<strong>大语言模型</strong>，单选可切换为<strong>决策模型（System One）</strong>。<code>OpenCode Go / Console</code> 预设自动套用 OpenCode 官方端点、<code>x-opencode-session</code> 会话头（保持真实客户端头）并兼容 <code>OPENCODE_API_KEY</code> / DSH 凭据。密钥隔离保存于 <code>state/llm-provider-secrets.json</code>，绝不回显。</p>
+      </div>
+      <div id="llmProvidersList" class="persona-list" style="margin-top:12px">加载中…</div>
+
+      <details id="llmProviderEditorDetails" class="settings-group" open style="margin-top:14px">
+        <summary id="llmProvEditorTitle">编辑供应商与模型</summary>
+        <div class="settings-content">
+          <div class="knowledge-form">
+            <label for="llmProvId">供应商 ID（小写字母/数字/横线）<input id="llmProvId" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="如 dogeapi / deepseek / my-relay"></label>
+            <label for="llmProvName">显示名称<input id="llmProvName" type="text" maxlength="80" placeholder="如 DogeAPI 中转"></label>
+            <label for="llmProvPreset">协议预设<select id="llmProvPreset">
+              <option value="custom">自定义 OpenAI 兼容供应商</option>
+              <option value="opencode-go">OpenCode Go（包月・OpenCode 协议）</option>
+              <option value="opencode-console">OpenCode Console（按量・OpenCode 协议）</option>
+            </select></label>
+            <div id="llmProvCustomUrls" class="knowledge-form">
+              <label for="llmProvBaseUrl">OpenAI 聊天接口地址（Chat Completions）<input id="llmProvBaseUrl" type="url" maxlength="2048" placeholder="https://example.com/v1/chat/completions"></label>
+              <label for="llmProvSystemOneUrl">System One 决策接口地址（可选，有决策模型时填写）<input id="llmProvSystemOneUrl" type="url" maxlength="2048" placeholder="https://example.com/systemone/v1/systemone"></label>
+            </div>
+            <label for="llmProvApiKey">API Key（留空保留已保存密钥）<input id="llmProvApiKey" type="password" maxlength="4096" autocomplete="new-password" placeholder="输入新密钥或留空不变"></label>
+            <label class="memory-toggle"><input id="llmProvClearApiKey" type="checkbox"> 清除已保存的 API Key</label>
+            <label for="llmProvApiKeyEnv">回退环境变量 / DSH 凭据名（可选）<input id="llmProvApiKeyEnv" type="text" maxlength="128" placeholder="如 OPENCODE_API_KEY 或自定义环境变量"></label>
+          </div>
+          <p id="llmProvCredHint" class="meta"></p>
+
+          <div class="row" style="margin-top:12px;justify-content:space-between;align-items:center">
+            <h3 style="margin:0">名下模型列表</h3>
+            <div class="row">
+              <button id="llmProvFetchModelsBtn" type="button" class="small">从 API 获取模型</button>
+              <button id="llmProvAddModelBtn" type="button" class="small">+ 添加模型</button>
+            </div>
+          </div>
+          <p class="meta">新模型默认类型为<strong>大语言模型</strong>；单选切为<strong>决策模型</strong>后会出现在「决策模型」页面的下拉列表中。从 API 获取并勾选添加时不会清空已有模型，同模型 ID 自动跳过不覆盖。</p>
+          <div id="llmProvModelsList" style="display:flex;flex-direction:column;gap:10px;margin-top:8px"></div>
+
+          <dialog id="llmFetchModelsDialog" class="console-dialog" aria-labelledby="llmFetchModelsTitle">
+            <div class="console-dialog-head">
+              <div>
+                <h3 id="llmFetchModelsTitle" style="margin:0">从 API 选择要添加的模型</h3>
+                <p id="llmFetchModelsMeta" class="meta" role="status"></p>
+              </div>
+              <button id="llmFetchModelsCloseBtn" type="button" class="icon-button" aria-label="关闭弹窗">×</button>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <input id="llmFetchModelsSearch" type="search" placeholder="按模型 ID 或提供方筛选…" style="flex:1 1 220px">
+              <button id="llmFetchModelsSelectAllBtn" type="button" class="small">全选当前</button>
+              <button id="llmFetchModelsClearBtn" type="button" class="small">取消全选</button>
+            </div>
+            <div id="llmFetchModelsList" class="console-dialog-list"></div>
+            <p id="llmFetchModelsErr" class="meta err" role="alert" hidden></p>
+            <div class="row" style="margin-top:12px;justify-content:space-between;align-items:center">
+              <span id="llmFetchModelsCount" class="meta">已选 0 个</span>
+              <div class="row">
+                <button id="llmFetchModelsCancelBtn" type="button" class="small">取消</button>
+                <button id="llmFetchModelsConfirmBtn" type="button" class="primary small">添加所选模型</button>
+              </div>
+            </div>
+          </dialog>
+
+          <div class="row" style="margin-top:14px">
+            <button id="llmProvSaveBtn" type="button" class="primary">保存供应商</button>
+            <button id="llmProvResetBtn" type="button" class="small">重置为新建</button>
+            <span id="llmProvSaveMsg" class="meta" role="status"></span>
+          </div>
+          <p id="llmProvTestMsg" class="meta" role="status" style="margin-top:6px"></p>
+        </div>
+      </details>
+    </section>
+<section id="section-llm-routes" data-page="providers" hidden class="card span-all">
+      <h2>后台任务模型分配</h2>
+      <p class="meta">默认使用「桥接直调」（未配齐对应供应商密钥前自动平滑回退 DSH，也可手动切回「跟随 DSH」）。桥接直调直接向所选供应商发无工具 HTTP 请求，不占主会话、不刷 DSH 后台会话，用量照常记入「令牌与花费」看板；下拉框仅列出上方供应商中类型为<strong>大语言模型</strong>的条目。</p>
+
+      <details class="settings-group" open>
+        <summary>旧记忆回顾（memory-curator）</summary>
+        <div class="settings-content">
+          <div class="knowledge-form">
+            <label for="llmRouteCuratorMode">运行方式<select id="llmRouteCuratorMode">
+              <option value="provider">桥接直调（默认・从供应商库选大语言模型）</option>
+              <option value="dsh">跟随 DSH（兼容回退）</option>
+            </select></label>
+            <div id="llmRouteCuratorFields" class="knowledge-form">
+              <label for="llmRouteCuratorModel">主模型<select id="llmRouteCuratorModel"></select></label>
+              <label for="llmRouteCuratorFallback">备选回退模型（可选）<select id="llmRouteCuratorFallback"></select></label>
+              <label for="llmRouteCuratorTimeout">超时（ms）<input id="llmRouteCuratorTimeout" type="number" min="5000" max="600000" step="1000"></label>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="settings-group" open>
+        <summary>黑话与人物画像学习（纯文本批次）</summary>
+        <div class="settings-content">
+          <div class="knowledge-form">
+            <label for="llmRouteLearnTextMode">运行方式<select id="llmRouteLearnTextMode">
+              <option value="provider">桥接直调（默认・从供应商库选大语言模型）</option>
+              <option value="dsh">跟随 DSH（兼容回退）</option>
+            </select></label>
+            <div id="llmRouteLearnTextFields" class="knowledge-form">
+              <label for="llmRouteLearnTextModel">主模型<select id="llmRouteLearnTextModel"></select></label>
+              <label for="llmRouteLearnTextFallback">备选回退模型（可选）<select id="llmRouteLearnTextFallback"></select></label>
+              <label for="llmRouteLearnTextTimeout">超时（ms）<input id="llmRouteLearnTextTimeout" type="number" min="5000" max="600000" step="1000"></label>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="settings-group" open>
+        <summary>表情包与商城整包学习（看图批次）</summary>
+        <div class="settings-content">
+          <p class="meta">桥接直调会直接通过多模态 <code>image_url</code> 传图（商城整包自动按每页 4 张分批注解合并），无需经过 <code>learning_images</code> MCP 工具；请选择支持图片输入的大语言模型。</p>
+          <div class="knowledge-form">
+            <label for="llmRouteLearnVisionMode">运行方式<select id="llmRouteLearnVisionMode">
+              <option value="provider">桥接直调（默认・从供应商库选多模态大语言模型）</option>
+              <option value="dsh">跟随 DSH（兼容回退）</option>
+            </select></label>
+            <div id="llmRouteLearnVisionFields" class="knowledge-form">
+              <label for="llmRouteLearnVisionModel">主模型<select id="llmRouteLearnVisionModel"></select></label>
+              <label for="llmRouteLearnVisionFallback">备选回退模型（可选）<select id="llmRouteLearnVisionFallback"></select></label>
+              <label for="llmRouteLearnVisionTimeout">超时（ms）<input id="llmRouteLearnVisionTimeout" type="number" min="5000" max="600000" step="1000"></label>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="settings-group">
+        <summary>每日长期记忆整理（memory-organizer）</summary>
+        <div class="settings-content">
+          <p class="meta">每日长期记忆整理依赖多轮记忆工具调用（<code>memory_search/read/save/replace/forget</code>）与分段断点回执，当前保持「跟随 DSH」，将在第二期补齐桥接侧工具循环后开放直调分配。</p>
+        </div>
+      </details>
+
+      <div class="row" style="margin-top:14px">
+        <button id="llmRoutesSaveBtn" type="button" class="primary">保存后台模型分配</button>
+        <span id="llmRoutesSaveMsg" class="meta" role="status"></span>
+      </div>
     </section>
 <section id="section-decision" data-page="decision" hidden class="card span-all">
       <div class="memory-heading">

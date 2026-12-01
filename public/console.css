@@ -58,6 +58,14 @@ main { margin-left:202px; padding:0 clamp(22px,4vw,66px) 40px; max-width:1700px 
 .desktop-agent-sleep-times { gap:12px 24px }
 .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
 .row>* { min-width:0; max-width:100% }
+dialog.console-dialog { width:min(680px, calc(100vw - 32px)); max-height:calc(100vh - 48px); padding:18px 20px; border:1px solid var(--line); border-radius:12px; background:var(--surface); color:var(--text); box-shadow:0 18px 48px rgba(0,0,0,.28) }
+dialog.console-dialog::backdrop { background:rgba(0,0,0,.45) }
+.console-dialog-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px }
+.console-dialog-list { margin-top:10px; max-height:min(380px, 50vh); overflow:auto; border:1px solid var(--line); border-radius:8px; padding:6px; display:flex; flex-direction:column; gap:4px }
+.console-dialog-item { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 9px; border-radius:6px; cursor:pointer }
+.console-dialog-item:hover { background:var(--selection) }
+.console-dialog-item.is-existing { opacity:.65; cursor:default }
+.console-dialog-item.is-existing:hover { background:transparent }
 .row input[type=text],.row input[type=search] { flex:1 1 170px }
 label { display:block; margin:10px 0 4px; font-size:13px; font-weight:550 }
 input:not([type=checkbox]):not([type=radio]),textarea,select { max-width:100%; min-width:0; padding:7px 10px; border:1px solid var(--line); border-radius:6px; background:var(--surface) }
