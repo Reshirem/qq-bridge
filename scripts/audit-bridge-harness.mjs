@@ -231,7 +231,7 @@ export async function bridgeHarness({ config = {}, files = {}, globals = {}, one
   return {
     closeUnreadStore: () => { dshMcp.close(); tokenLedger.close(); qqPeople?.flush(); closeQQUnreadStore(); }, sendStickerV2, startConsoleServer, refreshBridgeSettings, api, bot,
     syncStickerLibrary, getStickerImageData, visibleStickers, qqPeople,
-    learningWorker, runVisualLearning, analyzeCuratorGroup, decisionService, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, memoryOrganizerPatchText,
+    learningWorker, runVisualLearning, analyzeCuratorGroup, decisionService, refreshPresetList, runMemoryOrganizerQueue, runMemoryOrganizerHeadless, readMemoryOrganizerCompletedChunks, readMemoryOrganizerModel, resolveMemoryOrganizerModel, memoryOrganizerPatchText,
     chunkMemoryOrganizerEvents,
     ensureDesktopAgentSession, recreateDesktopAgentSession, getSocialV2State, checkDsh,
     isDshReady() { return dshReady; },

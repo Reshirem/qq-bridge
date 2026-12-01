@@ -13,6 +13,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createAMemorixGateway } from '../src/a-memorix-gateway.js';
 import { createMemoryOrganizerState, organizerEvidenceVersion, organizerTranscriptRecords } from '../src/memory-organizer.js';
+import { formatTurnEndError, runBackgroundTurn } from '../src/background-sessions.js';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 import { apply as organizerGuard } from '../src/memory-organizer-tool-guard.mjs';
 
@@ -1101,4 +1102,370 @@ test('read-only tool failures recover only on subsequent same-turn retries, neve
     assert.equal(forgetFailed.replay.receipts.has(1), false);
     assert.match(forgetFailed.replay.failures.get(1) ?? '', /memory_forget 返回失败/);
   } finally { await h.close(); }
+});
+
+test('runBackgroundTurn surfaces real DSH turn/end error codes and messages', async () => {
+  const errReason = {
+    kind: 'error',
+    error: {
+      code: 'INVALID_REQUEST',
+      message: 'dsh-opencode-go/minimax-m3: model "minimax-m3" produced no content at the output cap in a 258000-token window.'
+    }
+  };
+  assert.match(formatTurnEndError(errReason), /后台回合未正常完成（error）：\[INVALID_REQUEST\].*258000-token window/);
+
+  let submittedRpcId = '';
+  const api = {
+    async callUnary(method, payload) {
+      if (method === 'session/projections') {
+        return {
+          result: {
+            ok: true,
+            value: {
+              asOfSeq: 1,
+              values: {
+                agentPreset: 'memory-organizer',
+                modelSelection: { next: { provider: 'fixture', model: 'fixture' } }
+              }
+            }
+          }
+        };
+      }
+      if (method === 'session/prompt') {
+        submittedRpcId = payload.requestId;
+        return { result: { ok: true, value: { accepted: true } } };
+      }
+      throw new Error('unexpected unary: ' + method);
+    },
+    async readSessionState() {
+      return { running: false, queue: [], cursor: submittedRpcId ? 4 : 1 };
+    }
+  };
+  const readRange = async () => ({
+    complete: true,
+    records: [
+      { seq: 2, type: 'turn/start', data: { turn: 2 } },
+      { seq: 3, type: 'user/message', data: { message: { source: { rpcId: submittedRpcId, kind: 'rpc' }, content: 'task' } } },
+      { seq: 4, type: 'turn/end', data: { turn: 2, reason: errReason } }
+    ]
+  });
+  await assert.rejects(
+    runBackgroundTurn({ api, sessionId: 'org-1', preset: 'memory-organizer', model, task: 'task', timeoutMs: 5000, readRange }),
+    (error) => {
+      assert.match(error.message, /后台回合未正常完成（error）/);
+      assert.match(error.message, /INVALID_REQUEST/);
+      assert.match(error.message, /258000-token window/);
+      return true;
+    }
+  );
+});
+
+test('readMemoryOrganizerCompletedChunks marks error turns and tracks peak context tokens for rotation', async () => {
+  const h = await bridgeHarness();
+  const records = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'user/message', data: { content: '整理任务 fixture-job，当前是第 1/2 段' } },
+    { seq: 2, type: 'assistant/attempt', data: { turn: 1, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 3205, outputTokens: 100, cacheReadTokens: 250000, totalTokens: 253305 } } }] } },
+    { seq: 3, type: 'assistant/message', data: { content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { content: '整理任务 fixture-job，当前是第 2/2 段' } },
+    { seq: 7, type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'output cap in a 258000-token window' } } } }
+  ];
+  h.api.callUnary = async (method) => ({
+    result: {
+      ok: true,
+      value: method === 'session/projections'
+        ? { asOfSeq: records.length - 1, values: { agentPreset: 'memory-organizer' } }
+        : { records, hasMore: false }
+    }
+  });
+  try {
+    const state = await h.readMemoryOrganizerCompletedChunks(['org-overflow'], 'fixture-job', 2);
+    assert.deepEqual([...state.receipts.keys()], [1]);
+    assert.equal(state.needsRotation, true);
+    assert.equal(state.sessionTurnCount, 2);
+    assert.equal(state.sessionContextTokens, 253305);
+    assert.match(state.failures.get(2) ?? '', /INVALID_REQUEST.*258000-token window/);
+  } finally { await h.close(); }
+});
+
+test('retry clears stale modelSelection, rotates out of overflowed session, and resumes remaining chunks', async () => {
+  const jobId = 'rest:old-source:10';
+  const bigText = '甲'.repeat(12000);
+  const sourceRecords = [
+    { seq: 0, type: 'user/message', data: { content: `第一段内容 ${bigText}` } },
+    { seq: 1, type: 'user/message', data: { content: `第二段内容 ${bigText}` } }
+  ];
+  const oldSessionRecords = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'user/message', data: { content: `整理任务 ${jobId}，当前是第 1/2 段` } },
+    { seq: 2, type: 'assistant/message', data: { content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' } },
+    { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { content: `整理任务 ${jobId}，当前是第 2/2 段` } },
+    { seq: 6, type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'output cap in a 258000-token window' } } } }
+  ];
+  const sessionRecords = new Map([
+    ['old-source', sourceRecords],
+    ['org-old', oldSessionRecords]
+  ]);
+  const ranTurns = [];
+  let createdCount = 0;
+
+  const h = await bridgeHarness({
+    config: {
+      dsh: { provider: 'dsh-opencode-go', model: 'muse-spark-1.2-contributor', reasoningEffort: 'xhigh' }
+    },
+    files: {
+      'state/desktop-agent.json': { sessionId: 'current-main', agentToken: 'a'.repeat(64) },
+      'state/memory-organizer.json': {
+        version: 1,
+        sources: { 'old-source': { lastProcessedSeq: -1, lastScheduledSeq: 1 } },
+        sessionsByDay: { '2026-12-01': 'org-old' },
+        restScheduledDays: ['2026-12-01'],
+        jobs: [{
+          jobId,
+          kind: 'rest',
+          sourceSessionId: 'old-source',
+          fromSeq: -1,
+          throughSeq: 1,
+          triggerSeq: 1,
+          day: '2026-12-01',
+          status: 'failed',
+          progress: { stage: '整理失败，可重试', completed: 1, total: 2, evidenceVersion: 6, error: '后台回合未正常完成' },
+          modelSelection: { provider: 'dsh-opencode-go', model: 'minimax-m3', reasoningEffort: 'high' },
+          organizerSessionId: 'org-old',
+          organizerSessionIds: ['org-old'],
+          createdAt: 1000,
+          updatedAt: 2000,
+          error: '后台回合未正常完成',
+          result: null
+        }]
+      }
+    },
+    globals: {
+      createAMemorixGateway: () => ({ status: () => ({ configured: true }) }),
+      async runBackgroundTurn({ sessionId, model: usedModel, task }) {
+        ranTurns.push({ sessionId, model: { ...usedModel }, task });
+        const list = sessionRecords.get(sessionId) ?? [];
+        const base = list.length;
+        list.push(
+          { seq: base, type: 'turn/start', data: { turn: 1 } },
+          { seq: base + 1, type: 'user/message', data: { content: task } },
+          { seq: base + 2, type: 'assistant/message', data: { content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' } },
+          { seq: base + 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+        );
+        sessionRecords.set(sessionId, list);
+      }
+    }
+  });
+  h.api.workspace.create = async () => ({ result: { ok: true, value: { workspace: { workspaceId: 'ws-org' }, created: false } } });
+  h.api.sessions.create = async () => {
+    createdCount += 1;
+    const id = `org-fresh-${createdCount}`;
+    sessionRecords.set(id, []);
+    return { result: { ok: true, value: { sessionId: id } } };
+  };
+  h.api.sessions.rename = async () => ({ result: { ok: true, value: {} } });
+  h.api.sessions.list = async () => ({ result: { ok: true, value: { items: [] } } });
+  h.api.readWorkspaceState = async () => ({ items: [], archivedSessionIds: [] });
+  h.api.readSessionState = async (sessionId) => ({
+    running: false, queue: [], cursor: (sessionRecords.get(sessionId)?.length ?? 1) - 1
+  });
+  h.api.callUnary = async (method, payload) => {
+    if (method === 'session/projections') {
+      const sid = payload.sessionId;
+      const list = sessionRecords.get(sid) ?? [];
+      return {
+        result: {
+          ok: true,
+          value: {
+            asOfSeq: list.length - 1,
+            values: sid.startsWith('org-')
+              ? { agentPreset: 'memory-organizer' }
+              : { modelSelection: { lastUsed: { provider: 'dsh-opencode-go', model: 'minimax-m3', reasoningEffort: 'high' } } }
+          }
+        }
+      };
+    }
+    if (method === 'session/page') {
+      const sid = payload.address?.sessionId;
+      const list = sessionRecords.get(sid) ?? [];
+      const after = payload.afterSeq ?? -1;
+      const slice = list.filter((rec) => rec.seq > after);
+      return { result: { ok: true, value: { records: slice, hasMore: false } } };
+    }
+    throw new Error('unexpected unary: ' + method);
+  };
+
+  const server = h.startConsoleServer();
+  try {
+    if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+    const retryRes = await fetch(`http://127.0.0.1:${server.address().port}/api/memory/organizer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token' },
+      body: JSON.stringify({ action: 'retry', jobId }),
+      signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(retryRes.status, 200);
+    await h.runMemoryOrganizerQueue();
+
+    assert.equal(ranTurns.length, 1, 'chunk 1 must be recovered and only chunk 2 executed');
+    assert.equal(ranTurns[0].sessionId, 'org-fresh-1', 'must rotate away from overflowed org-old');
+    assert.deepEqual(ranTurns[0].model, {
+      provider: 'dsh-opencode-go',
+      model: 'muse-spark-1.2-contributor',
+      reasoningEffort: 'xhigh'
+    });
+    const persisted = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/memory-organizer.json'), 'utf8'));
+    const doneJob = persisted.jobs[0];
+    assert.equal(doneJob.status, 'completed', doneJob.error);
+    assert.equal(doneJob.progress.completed, 2);
+    assert.equal(doneJob.progress.total, 2);
+    assert.equal(doneJob.progress.error, '');
+    assert.equal(doneJob.progress.rotateSession, false);
+    assert.deepEqual(doneJob.organizerSessionIds, ['org-old', 'org-fresh-1']);
+    assert.equal(persisted.sources['old-source'].lastProcessedSeq, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+  }
+});
+
+test('organizer proactively rotates on context token threshold and auto-rotates once on mid-session overflow', async () => {
+  const bigText = '乙'.repeat(12000);
+  const sourceRecords = [
+    { seq: 0, type: 'user/message', data: { content: `段一 ${bigText}` } },
+    { seq: 1, type: 'user/message', data: { content: `段二 ${bigText}` } },
+    { seq: 2, type: 'user/message', data: { content: `段三 ${bigText}` } }
+  ];
+  const sessionRecords = new Map([['src', sourceRecords]]);
+  const turns = [];
+  let created = 0;
+  let injectedOverflow = false;
+
+  const h = await bridgeHarness({
+    config: { dsh: { provider: 'fixture', model: 'fixture-m' } },
+    files: {
+      'state/memory-organizer.json': {
+        version: 1,
+        sources: { src: { lastProcessedSeq: -1, lastScheduledSeq: 2 } },
+        sessionsByDay: {},
+        restScheduledDays: [],
+        jobs: [{
+          jobId: 'manual:rotate-test',
+          kind: 'manual',
+          sourceSessionId: 'src',
+          fromSeq: -1,
+          throughSeq: 2,
+          day: '2026-12-01',
+          status: 'queued',
+          progress: { stage: '排队中', completed: 0, total: null },
+          modelSelection: { provider: 'fixture', model: 'fixture-m' },
+          createdAt: 1000,
+          updatedAt: 1000,
+          error: '',
+          result: null
+        }]
+      }
+    },
+    globals: {
+      createAMemorixGateway: () => ({ status: () => ({ configured: true }) }),
+      async runBackgroundTurn({ sessionId, task }) {
+        const chunkMatch = task.match(/当前是第\s*(\d+)\s*\/\s*(\d+)\s*段/);
+        const chunk = Number(chunkMatch?.[1] ?? 0);
+        turns.push({ sessionId, chunk });
+        // Chunk 2 hits an unexpected context overflow on reused org-1 -> must auto-rotate once to org-2.
+        if (chunk === 2 && sessionId === 'org-1' && !injectedOverflow) {
+          injectedOverflow = true;
+          throw new Error('后台回合未正常完成（error）：[INVALID_REQUEST] model produced no content at the output cap in a 258000-token window');
+        }
+        const list = sessionRecords.get(sessionId) ?? [];
+        const base = list.length;
+        // Chunk 2 on org-2 reports 90,000 context tokens -> chunk 3 must proactively rotate to org-3.
+        const tokens = chunk === 2 ? 90_000 : 20_000;
+        list.push(
+          { seq: base, type: 'turn/start', data: { turn: base + 1 } },
+          { seq: base + 1, type: 'user/message', data: { content: task } },
+          { seq: base + 2, type: 'assistant/attempt', data: { turn: base + 1, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: tokens, outputTokens: 100, totalTokens: tokens + 100 } } }] } },
+          { seq: base + 3, type: 'assistant/message', data: { content: 'MEMORY_ORGANIZER_DONE MEMORY_ORGANIZER_NO_CHANGE' } },
+          { seq: base + 4, type: 'turn/end', data: { turn: base + 1, reason: { kind: 'completed' } } }
+        );
+        sessionRecords.set(sessionId, list);
+      }
+    }
+  });
+  h.api.workspace.create = async () => ({ result: { ok: true, value: { workspace: { workspaceId: 'ws-org' }, created: false } } });
+  h.api.sessions.create = async () => {
+    created += 1;
+    const id = `org-${created}`;
+    sessionRecords.set(id, []);
+    return { result: { ok: true, value: { sessionId: id } } };
+  };
+  h.api.sessions.rename = async () => ({ result: { ok: true, value: {} } });
+  h.api.sessions.list = async () => ({ result: { ok: true, value: { items: [] } } });
+  h.api.readWorkspaceState = async () => ({ items: [], archivedSessionIds: [] });
+  h.api.readSessionState = async (sessionId) => ({
+    running: false, queue: [], cursor: (sessionRecords.get(sessionId)?.length ?? 1) - 1
+  });
+  h.api.callUnary = async (method, payload) => {
+    if (method === 'session/projections') {
+      const list = sessionRecords.get(payload.sessionId) ?? [];
+      return { result: { ok: true, value: { asOfSeq: list.length - 1, values: { agentPreset: 'memory-organizer' } } } };
+    }
+    if (method === 'session/page') {
+      const list = sessionRecords.get(payload.address?.sessionId) ?? [];
+      const after = payload.afterSeq ?? -1;
+      return { result: { ok: true, value: { records: list.filter((rec) => rec.seq > after), hasMore: false } } };
+    }
+    throw new Error('unexpected unary: ' + method);
+  };
+
+  try {
+    await h.runMemoryOrganizerQueue();
+    assert.deepEqual(turns, [
+      { sessionId: 'org-1', chunk: 1 },
+      { sessionId: 'org-1', chunk: 2 },
+      { sessionId: 'org-2', chunk: 2 },
+      { sessionId: 'org-3', chunk: 3 }
+    ]);
+    const persisted = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/memory-organizer.json'), 'utf8'));
+    assert.equal(persisted.jobs[0].status, 'completed', persisted.jobs[0].error);
+    assert.deepEqual(persisted.jobs[0].organizerSessionIds, ['org-1', 'org-2', 'org-3']);
+  } finally { await h.close(); }
+});
+
+test('resolveMemoryOrganizerModel falls back to live session when unconfigured and honors Console model switches', async () => {
+  const h = await bridgeHarness({
+    files: {
+      'state/desktop-agent.json': { sessionId: 'main-live', agentToken: 'a'.repeat(64) }
+    }
+  });
+  h.api.callUnary = async (method, payload) => {
+    assert.equal(method, 'session/projections');
+    const selected = payload.sessionId === 'main-live'
+      ? { provider: 'dsh-live', model: 'live-model', reasoningEffort: 'medium' }
+      : { provider: 'dsh-old', model: 'old-model', reasoningEffort: 'low' };
+    return { result: { ok: true, value: { asOfSeq: 1, values: { modelSelection: { next: selected } } } } };
+  };
+  const server = h.startConsoleServer();
+  try {
+    if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+    const live = await h.resolveMemoryOrganizerModel('retired-source');
+    assert.deepEqual({ ...live }, { provider: 'dsh-live', model: 'live-model', reasoningEffort: 'medium' });
+
+    const switchRes = await fetch(`http://127.0.0.1:${server.address().port}/api/dsh/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token' },
+      body: JSON.stringify({ provider: 'console-p', model: 'console-m', reasoningEffort: 'high' }),
+      signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(switchRes.status, 200);
+    const updated = await h.resolveMemoryOrganizerModel('retired-source');
+    assert.deepEqual({ ...updated }, { provider: 'console-p', model: 'console-m', reasoningEffort: 'high' });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+  }
 });

@@ -254,7 +254,17 @@ export function createMemoryOrganizerState(initialState, persist) {
     retryJob(jobId) {
       const job = state.jobs.find((item) => item.jobId === String(jobId));
       if (!job || job.status !== 'failed') return null;
-      return updateJob(jobId, { status: 'queued', error: '', progress: { stage: '等待重试', completed: job.progress?.completed ?? 0 } });
+      return updateJob(jobId, {
+        status: 'queued',
+        error: '',
+        modelSelection: null,
+        progress: {
+          stage: '等待重试',
+          completed: job.progress?.completed ?? 0,
+          error: '',
+          rotateSession: true
+        }
+      });
     }
   };
 }

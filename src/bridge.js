@@ -61,14 +61,14 @@ import { toolResultDiagnostics, nextLlmRetryState, llmRetryFromSnapshot } from '
 import { createDshMcpManagement } from './dsh-mcp-management.js';
 import { extractForwardIds, forwardIdFromData, sanitizeForwardId, formatForwardResponse } from './forward.js';
 import { createModelCatalog } from './model-catalog.js';
-import { resolvePriceTable } from './model-prices.js';
+import { resolvePriceTable, normalizeUsage, totalTokensOf } from './model-prices.js';
 import { createTokenLedger, usageOfEvent } from './token-ledger.js';
 import { createAMemorixGateway, STICKER_NAMESPACE, validMemoryId } from './a-memorix-gateway.js';
 import { createChatLearningStore, createChatLearningWorker, normalizeLearningConfig, stickerWording } from './chat-learning.js';
 import { createPeopleStore, normalizeQQUserId } from './qq-people.js';
 import { createLearningSessionCleanup } from './learning-sessions.js';
 import { createLearningAssets } from './learning-assets.js';
-import { runBackgroundTurn, backgroundAnswerText, collectLearningTurn, learningSessionTitle } from './background-sessions.js';
+import { runBackgroundTurn, backgroundAnswerText, collectLearningTurn, learningSessionTitle, formatTurnEndDetail } from './background-sessions.js';
 import { memoryOrganizerDesktopProvider, memoryOrganizerCliLaunch } from './dsh-headless.js';
 import { createCurator, curatorTask } from './memory-curator.js';
 import { runLearningHeadless, LEARNING_JSON_RETRY_PROMPT, isLearningJsonSyntaxError } from './learning-runner.js';
@@ -893,6 +893,7 @@ function loadConfig() {
 
   // Keep explicit credentials distinct from a token discovered from the local DSH logs.
   cfg.dsh.authTokenExplicit = Boolean(cfg.dsh.authToken);
+  cfg.dsh.modelExplicit = Boolean(String(file.dsh?.provider ?? '').trim() && String(file.dsh?.model ?? '').trim());
   if (!cfg.dsh.authToken) cfg.dsh.authToken = discoverDshLaunchToken();
 
   // 思考强度可能被手工改成非法值（config.json 是用户可编辑的）。DeepSeek 适配器对非法值
@@ -2419,6 +2420,7 @@ async function main() {
     if (!memoryOrganizer) return;
     const models = new Map();
     for (const job of memoryOrganizer.jobs()) {
+      if (!job.modelSelection) continue;
       for (const sid of [job.organizerSessionId, ...(job.organizerSessionIds ?? [])]) {
         if (sid) models.set(sid, job.modelSelection);
       }
@@ -2447,6 +2449,36 @@ async function main() {
       model,
       ...(typeof effort === 'string' && effort.trim() ? { reasoningEffort: effort.trim() } : {})
     };
+  }
+
+  function configuredDshModelSelection() {
+    const provider = String(cfg.dsh?.provider ?? '').trim();
+    const model = String(cfg.dsh?.model ?? '').trim();
+    if (!cfg.dsh?.modelExplicit || !provider || !model) return null;
+    const effort = String(cfg.dsh?.reasoningEffort ?? '').trim();
+    return { provider, model, ...(effort ? { reasoningEffort: effort } : {}) };
+  }
+
+  async function resolveMemoryOrganizerModel(sourceSessionId) {
+    const configured = configuredDshModelSelection();
+    const targetSessionId = desktopAgentSessionId || sourceSessionId;
+    if (configured && (!targetSessionId || modelAppliedSessions.get(targetSessionId) !== modelSelectionEpoch)) {
+      return configured;
+    }
+    if (desktopAgentSessionId) {
+      try {
+        return await readMemoryOrganizerModel(desktopAgentSessionId);
+      } catch (error) {
+        if (configured) return configured;
+        if (desktopAgentSessionId === sourceSessionId) throw error;
+      }
+    }
+    try {
+      return await readMemoryOrganizerModel(sourceSessionId);
+    } catch (error) {
+      if (configured) return configured;
+      throw error;
+    }
   }
 
   function scheduleMemoryOrganizerRun(delayMs = 0) {
@@ -2793,7 +2825,10 @@ async function main() {
           if (!sessionId) failure ||= `DSH headless 未创建或恢复整理 Session（退出码 ${code}）`;
           if (code !== 0) failure ||= `DSH headless 退出码 ${code}`;
           const reason = finalEvent && Object.hasOwn(finalEvent, 'reason') ? finalEvent.reason : terminalReason;
-          if (reason?.kind !== 'completed') failure ||= `DSH headless 整理回合未正常完成（${String(reason?.kind || '缺少完成状态')}）`;
+          if (reason?.kind !== 'completed') {
+            const detail = formatTurnEndDetail(reason);
+            failure ||= `DSH headless 整理回合未正常完成（${String(reason?.kind || '缺少完成状态')}）${detail ? `：${detail}` : ''}`;
+          }
           if (!finalText.includes('MEMORY_ORGANIZER_DONE')) failure ||= '整理模型未返回完成标记';
           if (memoryWrites === 0 && !finalText.includes('MEMORY_ORGANIZER_NO_CHANGE')) {
             failure ||= '没有确认记忆写入，也没有确认本段无需写入';
@@ -2943,11 +2978,14 @@ async function main() {
   async function readMemoryOrganizerCompletedChunks(sessionIds, jobId, chunkCount, { recovering = false } = {}) {
     const sessionList = [...new Set((Array.isArray(sessionIds) ? sessionIds : [sessionIds])
       .map((id) => String(id ?? '').trim()).filter(Boolean))];
-    if (!sessionList.length) return { receipts: new Map(), needsRotation: false, sessionTurnCount: 0 };
+    if (!sessionList.length) {
+      return { receipts: new Map(), failures: new Map(), needsRotation: false, sessionTurnCount: 0, sessionContextTokens: 0, lastPreset: null };
+    }
     const records = [];
     let needsRotation = false;
     let lastPreset = null;
     let sessionTurnCount = 0;
+    let sessionContextTokens = 0;
     for (let sessionIndex = 0; sessionIndex < sessionList.length; sessionIndex += 1) {
       const sessionId = sessionList[sessionIndex];
       const projection = requireSequencedSessionProjection(unwrap(
@@ -2976,25 +3014,27 @@ async function main() {
         lastPreset = projection.values?.agentPreset ?? null;
         let turnStarted = false;
         let turnHasCompaction = false;
-        let turnCompactionEnded = false;
         for (const record of range.records) {
           const event = record?.event && typeof record.event === 'object' ? record.event : record;
+          const usage = usageOfEvent(event);
+          if (usage) {
+            const tokens = Math.max(totalTokensOf(normalizeUsage(usage)), Number(usage.totalTokens) || 0);
+            if (Number.isFinite(tokens) && tokens > sessionContextTokens) sessionContextTokens = tokens;
+          }
           if (event?.type === 'turn/start') {
             sessionTurnCount += 1;
             turnStarted = true;
             turnHasCompaction = false;
-            turnCompactionEnded = false;
           } else if (event?.type === 'compaction/start' && turnStarted) {
             turnHasCompaction = true;
-          } else if (event?.type === 'compaction/end' && turnStarted) {
-            turnCompactionEnded = true;
           } else if (event?.type === 'turn/end' && turnStarted) {
-            if (event.data?.reason?.kind === 'interrupted' && turnHasCompaction && !turnCompactionEnded) {
+            if (event.data?.reason?.kind !== 'completed' || turnHasCompaction) {
               needsRotation = true;
             }
             turnStarted = false;
           }
         }
+        if (turnStarted) needsRotation = true;
       }
     }
 
@@ -3092,7 +3132,8 @@ async function main() {
       }
       if (turn.reason !== 'completed') {
         if (taskChunk !== null && taskChunk >= 1 && taskChunk <= chunkCount && !confirmedTurns.has(taskChunk)) {
-          turnFailures.set(taskChunk, `整理回合未正常完成（${turn.reason || '缺少完成状态'}）`);
+          const detail = turn.reasonDetail ? `：${redactSensitiveText(turn.reasonDetail).slice(0, 400)}` : '';
+          turnFailures.set(taskChunk, `整理回合未正常完成（${turn.reason || '缺少完成状态'}）${detail}`);
         }
         return;
       }
@@ -3133,12 +3174,13 @@ async function main() {
       const event = record?.event && typeof record.event === 'object' ? record.event : record;
       if (event?.type === 'turn/start') {
         if (activeTurn) inspectTurn(activeTurn);
-        activeTurn = { turn: event.data?.turn, events: [event], reason: '' };
+        activeTurn = { turn: event.data?.turn, events: [event], reason: '', reasonDetail: '' };
       } else if (activeTurn) {
         activeTurn.events.push(event);
         if (event?.type === 'turn/end'
             && (activeTurn.turn === undefined || event.data?.turn === activeTurn.turn)) {
           activeTurn.reason = String(event.data?.reason?.kind ?? '');
+          activeTurn.reasonDetail = formatTurnEndDetail(event.data?.reason);
           inspectTurn(activeTurn);
           activeTurn = null;
         }
@@ -3153,7 +3195,7 @@ async function main() {
         newMemories: writes.reduce((sum, item) => sum + item.stored, 0)
       });
     }
-    return { receipts, failures: turnFailures, needsRotation, sessionTurnCount, lastPreset };
+    return { receipts, failures: turnFailures, needsRotation, sessionTurnCount, sessionContextTokens, lastPreset };
   }
 
   function chunkMemoryOrganizerEvents(events, maxBytes = 45_000) {
@@ -3175,9 +3217,15 @@ async function main() {
     return chunks;
   }
 
+  function isOrganizerContextOverflowError(error) {
+    const message = String(error?.message ?? error ?? '');
+    return /output cap in a \d+-token window|context_length_exceeded|maximum context length|context window|context limit|prompt (?:is )?too long|too many tokens|token(?:\s+count|\s+window|\s+limit)|exceeds (?:the )?(?:maximum|max) (?:number of )?tokens/i.test(message);
+  }
+
   async function processMemoryOrganizerJob(job) {
     if (!memoryOrganizer || !memoryGateway.status().configured) throw new Error('长期记忆 Gateway 尚未就绪');
-    const MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION = 8;
+    const MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION = 3;
+    const MAX_MEMORY_ORGANIZER_SESSION_TOKENS = 80_000;
     const day = job.day || memoryOrganizerDay();
     // Existing receipts and external IDs refer to the original chunk boundaries.
     const evidenceVersion = organizerEvidenceVersion(job);
@@ -3197,7 +3245,7 @@ async function main() {
       ...(organizerSessionId ? [organizerSessionId] : [])
     ])];
     if (!activeJob.modelSelection) {
-      const modelSelection = await readMemoryOrganizerModel(activeJob.sourceSessionId);
+      const modelSelection = await resolveMemoryOrganizerModel(activeJob.sourceSessionId);
       activeJob = memoryOrganizer.updateJob(activeJob.jobId, { modelSelection });
     }
     const range = await readMemoryOrganizerRange(activeJob.sourceSessionId, activeJob.fromSeq, activeJob.throughSeq);
@@ -3214,7 +3262,8 @@ async function main() {
     if (!events.length) {
       memoryOrganizer.updateJob(activeJob.jobId, {
         status: 'completed',
-        progress: { stage: '无可整理的可见记录', completed: 0, total: 0 },
+        error: '',
+        progress: { stage: '无可整理的可见记录', completed: 0, total: 0, error: '', rotateSession: false },
         result: { memoryWrites: 0, newMemories: 0, noChange: true }
       });
       return;
@@ -3232,8 +3281,11 @@ async function main() {
     if (recoveredState.lastPreset && !hostSession) throw new Error('已登记的整理会话使用了其他 preset');
     if (hostSession) await ensureMemoryOrganizerSessionTitle(organizerSessionId, day, organizerSessionIds.length);
     let sessionTurnCount = recoveredState.sessionTurnCount;
-    let rotateBeforeNextChunk = recoveredState.needsRotation
+    let sessionContextTokens = recoveredState.sessionContextTokens ?? 0;
+    let rotateBeforeNextChunk = Boolean(activeJob.progress?.rotateSession)
+      || recoveredState.needsRotation
       || sessionTurnCount >= MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION
+      || sessionContextTokens >= MAX_MEMORY_ORGANIZER_SESSION_TOKENS
       || /writer-held|already owned by an active write handle/i.test(String(activeJob.progress?.error ?? ''));
     let completedChunks = checkpointChunks;
     let memoryWrites = 0;
@@ -3258,54 +3310,80 @@ async function main() {
         });
         continue;
       }
-      if (rotateBeforeNextChunk || sessionTurnCount >= MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION) {
+      if (rotateBeforeNextChunk
+          || sessionTurnCount >= MAX_MEMORY_ORGANIZER_TURNS_PER_SESSION
+          || sessionContextTokens >= MAX_MEMORY_ORGANIZER_SESSION_TOKENS) {
         organizerSessionId = '';
         hostSession = false;
         rotateBeforeNextChunk = false;
         sessionTurnCount = 0;
+        sessionContextTokens = 0;
       }
       memoryOrganizer.updateJob(activeJob.jobId, {
         status: 'organizing',
-        progress: { stage: `整理第 ${index + 1}/${chunks.length} 段`, completed: completedChunks, total: chunks.length }
+        progress: { stage: `整理第 ${index + 1}/${chunks.length} 段`, completed: completedChunks, total: chunks.length, error: '' }
       });
       const evidence = evidenceVersion === 1
         ? chunks[index].filter(event => organizerToolLeafName(event.name) !== 'qq_list_stickers') : chunks[index];
       const task = buildMemoryOrganizerTask(activeJob, evidence, index, chunks.length);
-      if (!organizerSessionId) {
-        organizerSessionId = await createBackgroundSession('memory-organizer-workspace', '长期记忆整理', 'memory-organizer');
-        if (organizerSessionId) {
-          hostSession = true;
-          organizerSessionIds.push(organizerSessionId);
-          activeJob = memoryOrganizer.updateJob(activeJob.jobId, { organizerSessionId, organizerSessionIds });
-          memoryOrganizer.setSessionForDay(day, organizerSessionId);
-          await ensureMemoryOrganizerSessionTitle(organizerSessionId, day, organizerSessionIds.length);
-        }
-      }
       const onWrite = () => memoryOrganizer.updateJob(activeJob.jobId, {
         status: 'writing', progress: { stage: `写入第 ${index + 1}/${chunks.length} 段记忆`, completed: completedChunks, total: chunks.length }
       });
       let outcome;
-      if (hostSession) {
-        activeHostOrganizerSessionId = organizerSessionId;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const reusedSession = Boolean(organizerSessionId && sessionTurnCount > 0);
+        if (!organizerSessionId) {
+          organizerSessionId = await createBackgroundSession('memory-organizer-workspace', '长期记忆整理', 'memory-organizer');
+          if (organizerSessionId) {
+            hostSession = true;
+            organizerSessionIds.push(organizerSessionId);
+            activeJob = memoryOrganizer.updateJob(activeJob.jobId, {
+              organizerSessionId,
+              organizerSessionIds,
+              progress: { rotateSession: false }
+            });
+            memoryOrganizer.setSessionForDay(day, organizerSessionId);
+            await ensureMemoryOrganizerSessionTitle(organizerSessionId, day, organizerSessionIds.length);
+          }
+        }
         try {
-          await runBackgroundTurn({ api, sessionId: organizerSessionId, preset: 'memory-organizer', model: activeJob.modelSelection,
-            task, timeoutMs: 30 * 60000, readRange: readMemoryOrganizerRange, onEvent(event) {
-              if (event.type === 'tool/call' && isOrganizerWrite(organizerToolLeafName(event.data?.name))) onWrite();
-            },
-          });
-        } finally {
-          activeHostOrganizerSessionId = null;
-          await syncOrganizerUsage(organizerSessionId, activeJob.modelSelection);
+          if (hostSession) {
+            activeHostOrganizerSessionId = organizerSessionId;
+            try {
+              await runBackgroundTurn({ api, sessionId: organizerSessionId, preset: 'memory-organizer', model: activeJob.modelSelection,
+                task, timeoutMs: 30 * 60000, readRange: readMemoryOrganizerRange, onEvent(event) {
+                  if (event.type === 'tool/call' && isOrganizerWrite(organizerToolLeafName(event.data?.name))) onWrite();
+                },
+              });
+            } finally {
+              activeHostOrganizerSessionId = null;
+              await syncOrganizerUsage(organizerSessionId, activeJob.modelSelection);
+            }
+            const chunkState = await readMemoryOrganizerCompletedChunks([organizerSessionId], activeJob.jobId, chunks.length);
+            const receipt = chunkState.receipts.get(index + 1);
+            if (!receipt) {
+              const detail = chunkState.failures?.get(index + 1);
+              throw new Error(`整理回合缺少可核对的持久完成记录${detail ? `：${detail}` : ''}`);
+            }
+            if (chunkState.needsRotation) rotateBeforeNextChunk = true;
+            sessionContextTokens = Math.max(sessionContextTokens, chunkState.sessionContextTokens ?? 0);
+            outcome = { sessionId: organizerSessionId, ...receipt };
+          } else {
+            outcome = await runMemoryOrganizerHeadless(activeJob, task, activeJob.modelSelection, organizerSessionId, onWrite, index + 1);
+          }
+          break;
+        } catch (error) {
+          if (attempt === 0 && reusedSession && isOrganizerContextOverflowError(error)) {
+            log(`独立记忆整理第 ${index + 1}/${chunks.length} 段在复用会话触发上下文上限，新建整理会话重试一次`);
+            organizerSessionId = '';
+            hostSession = false;
+            rotateBeforeNextChunk = false;
+            sessionTurnCount = 0;
+            sessionContextTokens = 0;
+            continue;
+          }
+          throw error;
         }
-        const { receipts, failures } = await readMemoryOrganizerCompletedChunks([organizerSessionId], activeJob.jobId, chunks.length);
-        const receipt = receipts.get(index + 1);
-        if (!receipt) {
-          const detail = failures?.get(index + 1);
-          throw new Error(`整理回合缺少可核对的持久完成记录${detail ? `：${detail}` : ''}`);
-        }
-        outcome = { sessionId: organizerSessionId, ...receipt };
-      } else {
-        outcome = await runMemoryOrganizerHeadless(activeJob, task, activeJob.modelSelection, organizerSessionId, onWrite, index + 1);
       }
       if (organizerSessionId && outcome.sessionId !== organizerSessionId) {
         throw new Error('每日整理 Session ID 与任务记录不一致');
@@ -3315,7 +3393,8 @@ async function main() {
       memoryOrganizer.setSessionForDay(day, organizerSessionId);
       activeJob = memoryOrganizer.updateJob(activeJob.jobId, {
         organizerSessionId,
-        organizerSessionIds
+        organizerSessionIds,
+        progress: { rotateSession: false }
       });
       sessionTurnCount += 1;
       memoryWrites += outcome.memoryWrites;
@@ -3332,7 +3411,8 @@ async function main() {
     memoryOrganizer.clearSessionForDay(day, organizerSessionId);
     memoryOrganizer.updateJob(activeJob.jobId, {
       status: 'completed',
-      progress: { stage: '整理完成', completed: chunks.length, total: chunks.length },
+      error: '',
+      progress: { stage: '整理完成', completed: chunks.length, total: chunks.length, error: '', rotateSession: false },
       result: { memoryWrites, newMemories, noChange: newMemories === 0 }
     });
   }
@@ -5526,7 +5606,7 @@ async function main() {
           const file = readConfigObject(configFile);
           file.dsh = { ...(file.dsh ?? {}), provider, model, reasoningEffort: effort };
           atomicWriteConfigJson(configFile, file);
-          cfg.dsh = { ...(cfg.dsh ?? {}), provider, model, reasoningEffort: effort };
+          cfg.dsh = { ...(cfg.dsh ?? {}), provider, model, reasoningEffort: effort, modelExplicit: true };
           modelSelectionEpoch += 1;
           log(`控制台：DSH 模型已设为 ${provider}/${model}（${effort}，下一条消息生效）`);
           sendJson({ ok: true, provider, model, reasoningEffort: effort });

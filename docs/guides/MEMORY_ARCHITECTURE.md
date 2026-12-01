@@ -78,7 +78,7 @@ QQ 读取结果的 `text`、`plain`、`tail` 若完整值恰为通用占位 `[no
 
 `memory_read` 只接受记忆工具实际返回的 ID，不能用描述、占位词或猜测的 ID。Gateway 明确返回 `HTTP 404`、`code=not_found`、`message=memory not found` 时，桥接按“记录不存在”处理，MCP 返回 `found=false`。模型可重新检索；未找到旧记录不表示相关事实不存在，也不能据此虚构旧内容或更正关系。namespace/路由不存在、鉴权失败、连接失败、服务异常及写入失败仍是错误，不会作为空结果吞掉。WebUI 读取不存在的记录得到 `result=null`，替换操作不会继续写入。
 
-整理任务按同一来源顺序执行。前一范围失败时，后续范围保持排队。WebUI 重试从经过持久事件核对的完成分段继续。整理回合须以 `completed` 结束，最终答复须带有完成标记。Host 无法预建时沿用隔离 headless 模式，并检查进程正常退出。若一次保存失败，模型可在同一回合使用本段同一 `externalId` 修正重试，只有收到该条目已写入或已去重的 Gateway 回执，才会消除这次保存错误；若同一回合中 `memory_search` 失败，仅当在该失败结果之后新发起的 `memory_search` 调用成功返回时清除该检索错误（同批并行发起的兄弟调用成功不能清除）；若 `memory_read` 失败，仅当后续针对同一 ID 新发起的 `memory_read` 成功返回时清除；`memory_forget` 失败不可清除。未修复的工具错误会保留游标，并在 Host 回执核对与 headless 模式下均显示脱敏后的具体原因。桥接在提交新会话的第一段前设置日期和序号标题，达到八个回合时新建下一会话。任务完成后自动归档登记过的空闲整理会话，未完成任务引用的会话继续保留。
+整理任务按同一来源顺序执行。前一范围失败时，后续范围保持排队。WebUI 重试会清除旧模型锁定并重新解析当前主会话/配置的最新模型，同时轮换到新的干净整理会话，从经过持久事件核对的已完成分段继续（保留原证据版本与既有 `externalId` 边界）。整理回合须以 `completed` 结束，最终答复须带有完成标记；若回合以错误或中断结束，桥接将 DSH `turn/end` 的真实错误代码与摘要透出到任务状态。Host 无法预建时沿用隔离 headless 模式，并检查进程正常退出。若一次保存失败，模型可在同一回合使用本段同一 `externalId` 修正重试，只有收到该条目已写入或已去重的 Gateway 回执，才会消除这次保存错误；若同一回合中 `memory_search` 失败，仅当在该失败结果之后新发起的 `memory_search` 调用成功返回时清除该检索错误（同批并行发起的兄弟调用成功不能清除）；若 `memory_read` 失败，仅当后续针对同一 ID 新发起的 `memory_read` 成功返回时清除；`memory_forget` 失败不可清除。未修复的工具错误会保留游标，并在 Host 回执核对与 headless 模式下均显示脱敏后的具体原因。桥接在提交新会话的第一段前设置日期和序号标题，当单个整理会话达到 3 个回合、累计上下文用量达到 80,000 tokens、触发上下文压缩或上轮未正常完成时新建下一整理会话；若在复用会话上命中上下文窗口上限，自动新建干净会话重试该段一次。任务完成后自动归档登记过的空闲整理会话，未完成任务引用的会话继续保留。
 
 2026-11-04 排查发现，11 月 1 日的 190 段积压任务曾在第 76、133、163 段因不存在的 `memoryId` 返回 404；其中两次参数为 `PLACEHOLDER` 和 `see summary`。此前将所有读取错误统一判为整段失败，导致同来源后续任务等待。针对这条故障链，已补充 `npm run test:memory-organizer`：覆盖明确的缺失记录、真正的服务/写入错误、真实 MCP stdio 返回、CLI 完成状态、中文流分片，以及重启后完成分段的核对；全部使用隔离数据和模拟服务。
 
@@ -143,7 +143,7 @@ Windows 部署脚本将 A_Memorix `v2.0.0a4` 启动在 `127.0.0.1:8080`，创建
 
 离线回归已覆盖：
 - `scripts/test-memory-consolidation.mjs`：`memory_replace` 预读、同来源校验、`supersedes` 链延续、新写后删与检索去重；
-- `scripts/test-memory-organizer.mjs`：休息后每日整理证据提取（含 `[notice]` 占位、版本 4 桌面工具结果压缩、版本 5 溢出 QQ 列表严格恢复与版本 6 卡片占位升级合并）、缺失记录 `found=false` 处理、真实 MCP stdio 往返、写入回执与重启游标恢复；
+- `scripts/test-memory-organizer.mjs`：休息后每日整理证据提取（含 `[notice]` 占位、版本 4 桌面工具结果压缩、版本 5 溢出 QQ 列表严格恢复与版本 6 卡片占位升级合并）、缺失记录 `found=false` 处理、真实 MCP stdio 往返、写入回执、DSH `turn/end` 错误透出、重试刷新模型与会话轮换/上下文阈值保护以及重启游标恢复；
 - `scripts/test-a-memorix-readonly.mjs`：WebUI 原始段落 SQLite 只读分页、筛选、越界拒绝与数据库零修改保证；
 - `scripts/test-background-presets-dsh.mjs`：`memory-organizer` Host preset 工具隔离与会话归档。
 

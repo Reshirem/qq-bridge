@@ -4,6 +4,25 @@ import { unwrap, requireSequencedSessionProjection } from './dsh-client.js';
 import { parseLearningResult } from './learning-runner.js';
 import { MARKET_PAGE_SIZE } from './market-analysis.js';
 
+export function formatTurnEndDetail(reason) {
+  if (!reason || typeof reason !== 'object') return '';
+  const errObj = reason.error ?? reason.failure ?? null;
+  const code = typeof errObj?.code === 'string' ? errObj.code.trim()
+    : (typeof reason.code === 'string' ? reason.code.trim() : '');
+  const rawMessage = typeof errObj === 'string' ? errObj
+    : (typeof errObj?.message === 'string' ? errObj.message
+      : (typeof reason.message === 'string' ? reason.message : ''));
+  const message = rawMessage.replace(/\s+/g, ' ').trim();
+  if (message) return (code && !message.includes(code) ? `[${code}] ${message}` : message).slice(0, 500);
+  return code.slice(0, 120);
+}
+
+export function formatTurnEndError(reason, prefix = '后台回合未正常完成') {
+  const kind = typeof reason?.kind === 'string' ? reason.kind.trim() : '';
+  const detail = formatTurnEndDetail(reason);
+  return `${prefix}${kind ? `（${kind}）` : ''}${detail ? `：${detail}` : ''}`;
+}
+
 export function learningSessionTitle(task, mode, now = new Date()) {
   const { key, pack } = JSON.parse(task);
   if (mode === 'market') return '商城表情分析 · ' + (String(pack || '').replace(/\s+/g, ' ').trim().slice(0, 120) || '表情包');
@@ -63,7 +82,11 @@ export async function runBackgroundTurn({ api, sessionId, preset, model, task, t
           onEvent?.(ev);
           if (ev.type === 'turn/end') {
             submitted = false;
-            if (ev.data?.reason?.kind !== 'completed') throw new Error('后台回合未正常完成');
+            if (ev.data?.reason?.kind !== 'completed') {
+              const error = new Error(formatTurnEndError(ev.data?.reason));
+              error.turnEndReason = ev.data?.reason ?? null;
+              throw error;
+            }
             let settled = live;
             while (settled?.running) {
               await delay(100, undefined, { signal: stop });
