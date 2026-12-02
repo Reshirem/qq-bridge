@@ -37,6 +37,7 @@ const MAIN_GUARD_PATH = path.join(ROOT, 'plugins', 'qq-agent-presets', 'main-too
 const STILL_AVAILABLE = [
   'read', 'read_image', 'glob', 'grep',
   'web_search', 'web_fetch',
+  'subagent', 'list_agents', 'send_message', 'wait_agent',
   'mcp__qq__qq_send_message', 'mcp__qq-memory__memory_search',
   'mcp__dev__submit_plan', 'mcp__dev__task_result',
   'windows_computer_use_screenshot',
@@ -229,7 +230,69 @@ test('预设自带文件与命令工具行：web-app 会禁用宿主 tool-fs 一
 
 test('生成后的 bundle patch 里同样带着这些工具行', () => {
   const patch = fs.readFileSync(path.join(ROOT, 'plugins', 'qq-agent-presets', 'presets', 'desktop-agent.patch.yml'), 'utf8');
-  for (const row of ['tool-fs', 'tool-fs-search', 'tool-pwsh', 'tool-jobs']) {
+  for (const row of ['tool-fs', 'tool-fs-search', 'tool-pwsh', 'tool-jobs', 'tool-subagent-control', 'tool-subagent']) {
     assert.match(patch, new RegExp(`- id: ${row}\\b`), `bundle patch 必须包含 ${row}（否则 DSH 加载的 preset 里没有它）`);
   }
+  assert.match(patch, /agentPreset:\s*research-helper/, '主会话子代理必须绑定只读调研预设 research-helper');
+  assert.match(patch, /maxDepth:\s*1/, '子代理必须限制最大深度为 1 防止套娃');
+});
+
+test('只读调研子代理 preset (research-helper) 与守卫严格限定 6 个只读工具', async () => {
+  const yaml = (await import('js-yaml')).default;
+  const bgPatch = yaml.load(fs.readFileSync(path.join(ROOT, 'plugins', 'qq-agent-presets', 'presets', 'background.patch.yml'), 'utf8'));
+  const researchRow = bgPatch?.[0]?.insert?.find((entry) => entry?.config?.id === 'research-helper');
+  assert.ok(researchRow, 'background.patch.yml 必须声明 research-helper 预设');
+  const plugins = researchRow.config.plugins;
+  assert.equal(plugins.find((p) => p.id === 'research-helper-guard')?.name, 'qq-agent-presets/research-helper-guard.mjs');
+  const fsRow = plugins.find((p) => p.id === 'tool-fs');
+  assert.equal(fsRow?.config?.read, true);
+  assert.equal(fsRow?.config?.write, false);
+  assert.equal(fsRow?.config?.edit, false);
+  assert.equal(fsRow?.config?.applyPatch, false);
+  assert.ok(plugins.find((p) => p.id === 'tool-fs-search'));
+  assert.ok(plugins.find((p) => p.id === 'tool-web'));
+  assert.equal(plugins.find((p) => p.id === 'persona')?.config?.complete, true);
+  assert.equal(plugins.find((p) => p.id === 'persona')?.config?.includeRuntimeContext, false);
+
+  const guardFile = path.join(ROOT, 'plugins', 'qq-agent-presets', 'research-helper-guard.mjs');
+  assert.ok(fs.existsSync(guardFile), 'research-helper-guard.mjs 必须存在');
+  const { mod, guardFn, agentCreated } = await harness(guardFile);
+  assert.deepEqual([...mod.RESEARCH_HELPER_ALLOWED_TOOLS], ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch']);
+  assert.equal(typeof guardFn, 'function');
+  assert.equal(typeof agentCreated, 'function');
+
+  const allowedApplied = [];
+  const agentGuards = [];
+  agentCreated({
+    agent: {
+      ctx: {
+        tools: {
+          restrict(opts) { allowedApplied.push(opts); },
+          guard(fn) { agentGuards.push(fn); },
+        },
+      },
+    },
+  });
+  assert.deepEqual(allowedApplied, [{ allow: ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'] }]);
+  assert.equal(agentGuards.length, 1);
+
+  for (const okTool of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch']) {
+    assert.equal(guardFn({ name: okTool }), undefined, `允许只读工具 ${okTool}`);
+    assert.equal(agentGuards[0]({ name: okTool }), undefined);
+  }
+  for (const deniedTool of ['write', 'edit', 'apply_patch', 'pwsh', 'bash', 'subagent', 'mcp__qq__qq_send_message', 'mcp__dev__submit_plan', 'mcp__qq-memory__memory_save', 'windows_computer_use_click']) {
+    const res = guardFn({ name: deniedTool });
+    assert.ok(res && res.reason, `必须拒绝非只读或宿主工具 ${deniedTool}`);
+    assert.ok(agentGuards[0]({ name: deniedTool })?.reason);
+  }
+
+  // Fallback when attachment store is absent and `read_image` is not registered.
+  const fallbackApplied = [];
+  mod.applyResearchAllowlist({
+    restrict({ allow }) {
+      if (allow.includes('read_image')) throw new Error('unknown tool read_image');
+      fallbackApplied.push(allow);
+    },
+  });
+  assert.deepEqual(fallbackApplied, [['read', 'glob', 'grep', 'web_search', 'web_fetch']]);
 });
